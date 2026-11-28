@@ -165,7 +165,7 @@ impl AsyncWrite for MaybeTlsStream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx, buf_unused_flush()),
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
@@ -177,9 +177,6 @@ impl AsyncWrite for MaybeTlsStream {
         }
     }
 }
-
-#[inline]
-fn buf_unused_flush() {}
 
 impl MaybeTlsStream {
     async fn flush_io(&mut self) -> io::Result<()> {

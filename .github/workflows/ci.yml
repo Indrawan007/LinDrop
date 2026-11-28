@@ -21,9 +21,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libgtk-4-dev libadwaita-1-dev
       - name: Check & Build Full Workspace (Release LTO)
-        run: cargo build --workspace --release
-      - name: Run Core & mTLS E2E Tests
-        run: cargo test -p lindrop-core
+        run: cargo build --workspace --release --message-format=github
+      - name: Run Core, mTLS & WebRTC Backpressure E2E Tests
+        run: cargo test -p lindrop-core --message-format=github
 
   signaling-worker:
     name: Zero-Cost Signaling Policy Tests
