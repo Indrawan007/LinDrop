@@ -21,9 +21,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libgtk-4-dev libadwaita-1-dev
       - name: Check & Build Full Workspace (Release LTO)
-        run: cargo build --workspace --release --message-format=github
+        run: |
+          set -o pipefail
+          if ! cargo build --workspace --release 2>&1 | tee /tmp/cargo-build.log; then
+            ERR_SUMMARY="$(grep -E '^error' -A 3 /tmp/cargo-build.log | head -n 20 | tr '\n' ' ')"
+            echo "::error title=CargoBuild::${ERR_SUMMARY}"
+            exit 1
+          fi
       - name: Run Core, mTLS & WebRTC Backpressure E2E Tests
-        run: cargo test -p lindrop-core --message-format=github
+        run: |
+          set -o pipefail
+          if ! cargo test -p lindrop-core 2>&1 | tee /tmp/cargo-test.log; then
+            ERR_SUMMARY="$(tail -n 25 /tmp/cargo-test.log | tr '\n' ' ')"
+            echo "::error title=CargoTest::${ERR_SUMMARY}"
+            exit 1
+          fi
 
   signaling-worker:
     name: Zero-Cost Signaling Policy Tests
