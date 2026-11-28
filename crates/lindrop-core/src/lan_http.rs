@@ -28,6 +28,7 @@ use crate::progress::{ProgressSnapshot, ThrottledProgressTracker, TransferState}
 use crate::protocol::{
     FinalizeFileRequest, Platform, SessionKind, TransferSessionAnswer, TransferSessionOffer,
 };
+use crate::trust::PairCompletePayload;
 use crate::LAN_STREAM_CHUNK_BYTES;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -117,6 +118,9 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn approve_session(&self, peer_fingerprint_hex: &str, offer: &TransferSessionOffer) -> bool;
     fn on_progress(&self, snapshot: ProgressSnapshot);
     fn on_clipboard(&self, peer_fingerprint_hex: &str, payload: ClipboardPayload);
+    fn on_pair_complete(&self, _peer_addr: Option<SocketAddr>, _payload: PairCompletePayload) -> bool {
+        false
+    }
 }
 
 struct ActiveInboundSession {
@@ -174,6 +178,7 @@ impl LanTransferServer {
                         if let Err(err) = handle_inbound_connection(
                             tls_stream,
                             peer_fp,
+                            Some(peer_addr),
                             download_dir,
                             hooks,
                             sessions,
@@ -193,6 +198,7 @@ impl LanTransferServer {
 async fn handle_inbound_connection<S>(
     mut stream: S,
     peer_fp: String,
+    peer_addr: Option<SocketAddr>,
     download_dir: PathBuf,
     hooks: Arc<dyn SessionHooks>,
     sessions: Arc<Mutex<HashMap<String, ActiveInboundSession>>>,
@@ -206,6 +212,21 @@ where
         };
 
         match (req_head.method.as_str(), req_head.path.as_str()) {
+            ("POST", "/v1/pair-complete") => {
+                let body = read_exact_body(&mut stream, &req_head, MAX_JSON_BODY_BYTES).await?;
+                let mut payload: PairCompletePayload = serde_json::from_slice(&body)?;
+                if payload.responder_addr.is_none() {
+                    if let Some(pa) = peer_addr {
+                        payload.responder_addr = Some(SocketAddr::new(pa.ip(), crate::DEFAULT_LAN_PORT).to_string());
+                    }
+                }
+                if hooks.on_pair_complete(peer_addr, payload) {
+                    write_empty_response(&mut stream, 200, "OK").await?;
+                } else {
+                    write_empty_response(&mut stream, 403, "Invalid QR Pair Proof").await?;
+                }
+            }
+
             ("POST", "/v1/sessions") => {
                 let body = read_exact_body(&mut stream, &req_head, MAX_JSON_BODY_BYTES).await?;
                 let offer: TransferSessionOffer = serde_json::from_slice(&body)?;
@@ -426,6 +447,28 @@ impl LanTransferClient {
         }
     }
 
+    pub async fn send_pair_complete(
+        &self,
+        peer_addr: SocketAddr,
+        expected_peer_fp: Option<String>,
+        payload: &PairCompletePayload,
+    ) -> Result<(), TransferError> {
+        let mut tls = self.connect_mtls(peer_addr, expected_peer_fp).await?;
+        let body = serde_json::to_vec(payload)?;
+        write_http_request(&mut tls, "POST", "/v1/pair-complete", &[], &body).await?;
+        let resp = read_http_head(&mut tls)
+            .await?
+            .ok_or_else(|| TransferError::Http("empty response on /v1/pair-complete".into()))?;
+        let _ = read_exact_body(&mut tls, &resp, MAX_JSON_BODY_BYTES).await?;
+        if resp.status_code != 200 {
+            return Err(TransferError::Rejected(format!(
+                "pair-complete HTTP {}",
+                resp.status_code
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn send_clipboard(
         &self,
         peer_addr: SocketAddr,
@@ -606,11 +649,31 @@ impl LanTransferClient {
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransferError> {
         let client_cfg = self.identity.build_mtls_client_config(expected_peer_fp)?;
         let connector = TlsConnector::from(client_cfg);
-        let tcp = TcpStream::connect(peer_addr).await?;
+        let tcp = tokio::time::timeout(
+            std::time::Duration::from_millis(1800),
+            TcpStream::connect(peer_addr),
+        )
+        .await
+        .map_err(|_| {
+            TransferError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer LAN port unreachable (device offline or different network)",
+            ))
+        })??;
         let _ = tcp.set_nodelay(true);
         let server_name = ServerName::try_from("lindrop.local")
             .map_err(|e| TransferError::Http(e.to_string()))?;
-        let tls = connector.connect(server_name, tcp).await?;
+        let tls = tokio::time::timeout(
+            std::time::Duration::from_millis(2500),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| {
+            TransferError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "mTLS handshake timed out",
+            ))
+        })??;
         Ok(tls)
     }
 }

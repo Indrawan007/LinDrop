@@ -1,11 +1,12 @@
 //! `lindrop-gtk` — On-Demand GTK4 + Libadwaita Window for LinDrop.
 //!
-//! Resource design:
-//! - Launches in < 80 ms when invoked from Desktop launcher or System Tray.
-//! - Supports native Wayland (`wl_data_device`) & X11 Drag-and-Drop via `gtk::DropTarget`.
-//! - Polls daemon progress events at max 10 Hz (`100 ms`) for zero UI/CPU jank.
-//! - Exits process completely (`0 MB` UI/GPU RAM) as soon as the window closes;
-//!   `lindropd` remains active in the background (~5 MB RAM) to receive incoming files.
+//! Resource & UX design:
+//! - Launches in `< 80 ms` and automatically triggers `SyncOffline` on startup (`manual_open_only`),
+//!   pulling & `BLAKE3`-verifying any E2EE files sent while this PC was powered OFF!
+//! - Displays a crisp native QR Code (`PermanentPairQr` v2) so Android pairs forever in 1 scan.
+//! - Supports Wayland & X11 Drag-and-Drop whether the paired Android device is ON (LAN P2P)
+//!   or completely powered OFF (E2EE Cloudflare R2 Mailbox / Disk Outbox).
+//! - Exits process completely (`0 MB` UI/GPU RAM) as soon as the window closes.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
@@ -21,7 +22,9 @@ use gtk::{gdk, gio, glib};
 use lindrop_core::ipc::{
     default_unix_socket_path, IpcRequest, IpcResponse, TransferControlAction,
 };
+use lindrop_core::outbox::SmartDeliveryMode;
 use lindrop_core::progress::{ProgressSnapshot, TransferState};
+use lindrop_core::qr::render_qr_png;
 
 const APP_ID: &str = "io.github.indrawan007.LinDrop";
 
@@ -33,33 +36,72 @@ fn main() -> glib::ExitCode {
 
 fn build_ui(app: &adw::Application) {
     let header = adw::HeaderBar::new();
+    let sync_btn = gtk::Button::builder()
+        .label("Sinkronkan")
+        .tooltip_text("Tarik file offline dari Kotak Surat E2EE & kirim antrean Outbox")
+        .build();
+    header.pack_end(&sync_btn);
+
     let active_session_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
     let peer_entry = gtk::Entry::builder()
-        .placeholder_text("Target Android Peer or IP:53317 (e.g. 192.168.1.50:53317)")
+        .placeholder_text("Nama HP Terhubung (tetap terkirim walau HP mati) atau IP:53317")
         .margin_start(16)
         .margin_end(16)
         .build();
 
-    if let Some(first_peer) = query_first_discovered_peer() {
+    if let Some(first_peer) = query_first_peer_name_or_id() {
         peer_entry.set_text(&first_peer);
     }
+
+    let mailbox_entry = gtk::Entry::builder()
+        .placeholder_text("URL Cloud Mailbox Gratis (opsional, mis: https://lindrop.workers.dev)")
+        .hexpand(true)
+        .build();
+    if let Some(existing_mbx) = query_default_mailbox_url() {
+        mailbox_entry.set_text(&existing_mbx);
+    }
+    let save_mbx_btn = gtk::Button::with_label("Simpan Cloud");
+    let mbx_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    mbx_row.append(&mailbox_entry);
+    mbx_row.append(&save_mbx_btn);
 
     let status_subtitle = query_daemon_subtitle();
     let status_page = adw::StatusPage::builder()
         .icon_name("folder-publicshare-symbolic")
-        .title("Drop Files or Folders Here")
+        .title("Seret & Lepas Berkas ke Sini")
         .description(&status_subtitle)
         .vexpand(true)
         .build();
 
-    let pair_btn = gtk::Button::builder()
-        .label("Pair via QR / 6-Digit PIN")
+    let qr_picture = gtk::Picture::builder()
+        .visible(false)
+        .can_shrink(false)
+        .halign(gtk::Align::Center)
+        .margin_top(6)
+        .margin_bottom(6)
+        .build();
+    qr_picture.set_size_request(220, 220);
+
+    let qr_btn = gtk::Button::builder()
+        .label("Tampilkan Kode QR (Hubungkan Selamanya)")
         .css_classes(["suggested-action", "pill"])
         .halign(gtk::Align::Center)
         .build();
 
-    status_page.set_child(Some(&pair_btn));
+    let center_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .halign(gtk::Align::Center)
+        .build();
+    center_box.append(&qr_picture);
+    center_box.append(&qr_btn);
+    status_page.set_child(Some(&center_box));
 
     let progress_bar = gtk::ProgressBar::builder()
         .show_text(true)
@@ -74,10 +116,10 @@ fn build_ui(app: &adw::Application) {
         .halign(gtk::Align::Center)
         .visible(false)
         .build();
-    let pause_btn = gtk::Button::with_label("Pause");
-    let resume_btn = gtk::Button::with_label("Resume");
+    let pause_btn = gtk::Button::with_label("Jeda");
+    let resume_btn = gtk::Button::with_label("Lanjutkan");
     let cancel_btn = gtk::Button::builder()
-        .label("Cancel")
+        .label("Batal")
         .css_classes(["destructive-action"])
         .build();
     action_row.append(&pause_btn);
@@ -85,7 +127,7 @@ fn build_ui(app: &adw::Application) {
     action_row.append(&cancel_btn);
 
     let feedback_label = gtk::Label::builder()
-        .label("Wayland & X11 Zero-Temp Streaming Ready")
+        .label("Memeriksa kotak surat terenkripsi & antrean offline...")
         .css_classes(["dim-label"])
         .selectable(true)
         .margin_top(6)
@@ -95,31 +137,67 @@ fn build_ui(app: &adw::Application) {
         .wrap(true)
         .build();
 
-    // Pair button handler
-    let fb_for_pair = feedback_label.clone();
-    pair_btn.connect_clicked(move |_| match send_daemon_request(&IpcRequest::StartPairing) {
-        Ok(IpcResponse::PairingReady { ticket }) => {
-            fb_for_pair.set_label(&format!(
-                "6-Digit PIN: {}  |  {}",
-                ticket.signaling_room,
-                ticket.to_uri()
-            ));
+    // Save Cloudflare R2 Mailbox URL handler
+    let fb_for_mbx = feedback_label.clone();
+    let mbx_entry_clone = mailbox_entry.clone();
+    save_mbx_btn.connect_clicked(move |_| {
+        let txt = mbx_entry_clone.text().trim().to_string();
+        let url_opt = if txt.is_empty() { None } else { Some(txt) };
+        match send_daemon_request(&IpcRequest::SetMailboxUrl { url: url_opt }) {
+            Ok(IpcResponse::Ack) => {
+                fb_for_mbx.set_label(
+                    "URL Cloud Mailbox E2EE tersimpan! Scan ulang QR sekali jika ingin menyertakannya otomatis ke HP.",
+                );
+            }
+            Ok(IpcResponse::Error { message }) => fb_for_mbx.set_label(&message),
+            Err(e) => fb_for_mbx.set_label(&format!("Daemon belum aktif: {e}")),
+            _ => {}
         }
-        Ok(IpcResponse::Error { message }) => {
-            fb_for_pair.set_label(&format!("Daemon error: {message}"));
-        }
-        Err(err) => {
-            fb_for_pair.set_label(&format!("lindropd offline ({err})"));
-        }
-        _ => {}
     });
 
-    // Pause / Resume / Cancel handlers
+    // Generate & display crisp Permanent QR Code (`v=2`)
+    let fb_for_qr = feedback_label.clone();
+    let pic_for_qr = qr_picture.clone();
+    qr_btn.connect_clicked(move |_| {
+        match send_daemon_request(&IpcRequest::GeneratePermanentQr) {
+            Ok(IpcResponse::PermanentQrReady { uri, .. }) => {
+                if let Ok(png_bytes) = render_qr_png(&uri, 5, 3) {
+                    let gbytes = glib::Bytes::from(&png_bytes);
+                    if let Ok(tex) = gdk::Texture::from_bytes(&gbytes) {
+                        pic_for_qr.set_paintable(Some(&tex));
+                        pic_for_qr.set_visible(true);
+                    }
+                }
+                fb_for_qr.set_label(
+                    "Scan QR ini sekali saja dari kamera aplikasi LinDrop di HP — kedua perangkat terhubung selamanya!",
+                );
+            }
+            Ok(IpcResponse::Error { message }) => {
+                fb_for_qr.set_label(&format!("Error daemon: {message}"));
+            }
+            Err(err) => {
+                fb_for_qr.set_label(&format!("lindropd belum berjalan ({err})"));
+            }
+            _ => {}
+        }
+    });
+
+    // Manual & Startup Sync (`manual_open_only` zero-idle-drain mode!)
+    let (sync_tx, sync_rx) = mpsc::channel::<String>();
+    trigger_background_sync(sync_tx.clone());
+
+    let sync_tx_btn = sync_tx.clone();
+    let fb_sync_click = feedback_label.clone();
+    sync_btn.connect_clicked(move |_| {
+        fb_sync_click.set_label("Menyinkronkan kotak surat terenkripsi & antrean Outbox...");
+        trigger_background_sync(sync_tx_btn.clone());
+    });
+
     wire_control_btn(&pause_btn, &active_session_id, TransferControlAction::Pause);
     wire_control_btn(&resume_btn, &active_session_id, TransferControlAction::Resume);
     wire_control_btn(&cancel_btn, &active_session_id, TransferControlAction::Cancel);
 
-    // Native Wayland / X11 File Manager Drag-and-Drop (Nautilus, Dolphin, Thunar, Nemo)
+    // Native Wayland / X11 Drag-and-Drop
     let drop_target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
     let fb_for_drop = feedback_label.clone();
     let peer_for_drop = peer_entry.clone();
@@ -154,13 +232,24 @@ fn build_ui(app: &adw::Application) {
                         session_id,
                         file_count,
                         total_bytes,
+                        delivery_mode,
                     }) => {
                         *sess_for_drop.borrow_mut() = Some(session_id);
                         pb_for_drop.set_fraction(0.0);
                         pb_for_drop.set_visible(true);
                         row_for_drop.set_visible(true);
+                        let mode_desc = match delivery_mode {
+                            Some(SmartDeliveryMode::DirectLanP2p) => "Langsung P2P Wi-Fi/LAN",
+                            Some(SmartDeliveryMode::EncryptedCloudMailbox) => {
+                                "HP sedang mati -> Titip E2EE Cloud (masuk otomatis saat dibuka)"
+                            }
+                            Some(SmartDeliveryMode::LocalDiskOutbox) => {
+                                "HP sedang mati -> Masuk Antrean Kirim Otomatis"
+                            }
+                            None => "Mengirim...",
+                        };
                         fb_for_drop.set_label(&format!(
-                            "Streaming {file_count} item(s) ({:.2} MiB)...",
+                            "{file_count} berkas ({:.2} MiB) • {mode_desc}",
                             (total_bytes as f64) / (1024.0 * 1024.0)
                         ));
                     }
@@ -168,7 +257,7 @@ fn build_ui(app: &adw::Application) {
                         fb_for_drop.set_label(&format!("Error: {message}"));
                     }
                     Err(err) => {
-                        fb_for_drop.set_label(&format!("lindropd unreachable: {err}"));
+                        fb_for_drop.set_label(&format!("lindropd tidak terjangkau: {err}"));
                     }
                     _ => {}
                 }
@@ -178,12 +267,24 @@ fn build_ui(app: &adw::Application) {
         false
     });
 
-    // Subscribe to 10 Hz live progress events from `lindropd`
+    // Poll 10 Hz live progress + sync completion notifications
     let rx = spawn_event_subscriber();
     let pb_poll = progress_bar.clone();
     let row_poll = action_row.clone();
     let fb_poll = feedback_label.clone();
+    let peer_poll = peer_entry.clone();
+    let status_poll = status_page.clone();
     glib::timeout_add_local(Duration::from_millis(100), move || {
+        while let Ok(sync_msg) = sync_rx.try_recv() {
+            fb_poll.set_label(&sync_msg);
+            status_poll.set_description(Some(&query_daemon_subtitle()));
+            if peer_poll.text().trim().is_empty() {
+                if let Some(p) = query_first_peer_name_or_id() {
+                    peer_poll.set_text(&p);
+                }
+            }
+        }
+
         while let Ok(snap) = rx.try_recv() {
             let frac = if snap.total_bytes > 0 {
                 (snap.transferred_bytes as f64 / snap.total_bytes as f64).clamp(0.0, 1.0)
@@ -200,7 +301,7 @@ fn build_ui(app: &adw::Application) {
                 TransferState::Completed | TransferState::Cancelled | TransferState::Failed
             ) {
                 row_poll.set_visible(false);
-                fb_poll.set_label(&format!("Transfer {:?} ({})", snap.state, snap.session_id));
+                fb_poll.set_label(&format!("Status transfer: {:?} ({})", snap.state, snap.session_id));
             }
         }
         glib::ControlFlow::Continue
@@ -209,6 +310,7 @@ fn build_ui(app: &adw::Application) {
     let content_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content_box.append(&header);
     content_box.append(&peer_entry);
+    content_box.append(&mbx_row);
     content_box.append(&status_page);
     content_box.append(&progress_bar);
     content_box.append(&action_row);
@@ -218,14 +320,51 @@ fn build_ui(app: &adw::Application) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("LinDrop")
-        .default_width(480)
-        .default_height(480)
+        .default_width(500)
+        .default_height(560)
         .content(&content_box)
-        // Do NOT hide-on-close: let the GTK process terminate so idle GUI RAM = 0 MB!
         .hide_on_close(false)
         .build();
 
     window.present();
+}
+
+fn trigger_background_sync(tx: mpsc::Sender<String>) {
+    thread::spawn(move || {
+        let msg = match send_daemon_request(&IpcRequest::SyncOffline) {
+            Ok(IpcResponse::SyncResult {
+                downloaded_files,
+                received_clipboards,
+                newly_paired,
+                flushed_outbox_jobs,
+                pending_outbox_jobs,
+            }) => {
+                if downloaded_files.is_empty()
+                    && received_clipboards == 0
+                    && newly_paired.is_empty()
+                    && flushed_outbox_jobs == 0
+                {
+                    if pending_outbox_jobs > 0 {
+                        format!(
+                            "Siap • {pending_outbox_jobs} berkas di antrean menunggu perangkat tujuan aktif."
+                        )
+                    } else {
+                        "Siap kirim kapan saja (P2P Wi-Fi langsung atau Titip Terenkripsi E2EE saat perangkat mati).".into()
+                    }
+                } else {
+                    format!(
+                        "Sinkron otomatis selesai: {} file offline masuk, {} clipboard, {} pasangan baru, {} antrean terkirim!",
+                        downloaded_files.len(),
+                        received_clipboards,
+                        newly_paired.len(),
+                        flushed_outbox_jobs
+                    )
+                }
+            }
+            _ => "Siap menerima & mengirim berkas.".into(),
+        };
+        let _ = tx.send(msg);
+    });
 }
 
 fn wire_control_btn(
@@ -266,9 +405,19 @@ fn spawn_event_subscriber() -> mpsc::Receiver<ProgressSnapshot> {
     rx
 }
 
-fn query_first_discovered_peer() -> Option<String> {
+fn query_first_peer_name_or_id() -> Option<String> {
     match send_daemon_request(&IpcRequest::ListPeers).ok()? {
-        IpcResponse::Peers { peers } => peers.into_iter().next().map(|p| p.peer_id),
+        IpcResponse::Peers { peers } => peers.into_iter().next().map(|p| p.display_name),
+        _ => None,
+    }
+}
+
+fn query_default_mailbox_url() -> Option<String> {
+    match send_daemon_request(&IpcRequest::Status).ok()? {
+        IpcResponse::Status {
+            default_mailbox_url,
+            ..
+        } => default_mailbox_url,
         _ => None,
     }
 }
@@ -279,11 +428,12 @@ fn query_daemon_subtitle() -> String {
             device_name,
             listen_port,
             trusted_count,
+            outbox_pending,
             ..
         }) => format!(
-            "Visible as \"{device_name}\" on port {listen_port} (mTLS 1.3 • {trusted_count} trusted)"
+            "\"{device_name}\" • Port {listen_port} • {trusted_count} Perangkat Terhubung Selamanya • {outbox_pending} Antrean"
         ),
-        _ => "Background daemon (lindropd) is not running — start via systemctl --user".into(),
+        _ => "Daemon latar belakang (lindropd) belum aktif".into(),
     }
 }
 

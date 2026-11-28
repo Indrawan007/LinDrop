@@ -2,7 +2,7 @@ name: LinDrop CI
 
 on:
   push:
-    branches: ["main", "arena/**"]
+    branches: ["main"]
   pull_request:
 
 jobs:
@@ -97,6 +97,11 @@ jobs:
           set +e
           gradle assembleRelease --no-daemon --console=plain > /tmp/gradle-build.log 2>&1
           RC=$?
+          if [ "$RC" -ne 0 ] && grep -q "Could not resolve" /tmp/gradle-build.log; then
+            sleep 5
+            gradle assembleRelease --no-daemon --refresh-dependencies --console=plain > /tmp/gradle-build.log 2>&1
+            RC=$?
+          fi
           cat /tmp/gradle-build.log
           if [ "$RC" -ne 0 ]; then
             ERR_MSG="$(grep -E '(^e: |FAILURE:|What went wrong)' -A 6 /tmp/gradle-build.log | head -n 30 | tr '\n\r%' '   ')"

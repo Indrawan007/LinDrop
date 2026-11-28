@@ -1,8 +1,11 @@
 # LinDrop
 
-**Fast, Zero-Bloat, Zero-Server-Cost File & Clipboard Drop between Linux Desktop and Android.**
+**Fast, Zero-Bloat, Zero-Server-Cost File & Clipboard Drop between Linux Desktop and Android — Termasuk Saat Perangkat Tujuan Sedang Mati!**
 
-LinDrop dibangun khusus untuk *Linux Power User* yang menginginkan transfer file & teks dua arah berkecepatan penuh (**60–110+ MB/s** di LAN) maupun lintas jaringan (**P2P WebRTC E2EE**) dengan biaya infrastruktur **Rp 0**, jejak RAM minimal, dan **0% pemakaian baterai background** saat idle.
+LinDrop dibangun untuk pengguna Linux & Android yang menginginkan:
+1. **Scan Kode QR Sekali, Terhubung Selamanya:** Tidak perlu ketik PIN berulang kali. Pasangkan sekali lewat kamera HP $\rightarrow$ kedua perangkat saling mengenali permanen (Ed25519 + kunci rahasia 256-bit).
+2. **Tetap Bisa Kirim Saat Perangkat Tujuan Mati:** Jika perangkat penerima sedang mati / aplikasi ditutup, file dienkripsi *End-to-End* (`ChaCha20-Poly1305`) lalu dititip sementara ke **Cloudflare R2 Free Tier** (gratis 10 GB, **Rp 0 biaya unduh/egress**) dan **langsung dihapus otomatis dari cloud** begitu diterima & diverifikasi `BLAKE3` saat aplikasi dibuka!
+3. **0% Baterai Idle (Zero Background Drain):** Sinkronisasi otomatis berjalan seketika saat aplikasi dibuka manual — tanpa servis latar belakang abadi yang menguras baterai HP.
 
 ---
 
@@ -10,11 +13,26 @@ LinDrop dibangun khusus untuk *Linux Power User* yang menginginkan transfer file
 
 | Aspek | Desain Rekayasa LinDrop |
 | :--- | :--- |
-| **Shared Engine (`lindrop-core`)** | Ditulis dalam **Rust** tanpa Garbage Collector. Pemakaian memori **konstan `O(1)`** (~1 MB buffer stream) baik untuk file 2 MB maupun ISO 64 GB. |
-| **Linux Desktop (`Split Daemon + GTK4`)** | **`lindropd`** berjalan headless via `systemd --user` (**< 8 MB RAM**, 0% CPU). Jendela **`lindrop-gtk`** (GTK4 + Libadwaita, Wayland & X11 Drag-and-Drop) hanya menyala *on-demand* dan keluar penuh (**0 MB GUI RAM**) saat ditutup. Dilengkapi **`lindrop` CLI** (< 2 ms startup). |
-| **Android Native (`Kotlin + Compose`)** | **Instant Share Sheet** (< 200 ms translucent `ModalBottomSheet`), **Zero-Copy Streaming** langsung dari kernel `ParcelFileDescriptor` (tanpa menyalin video 4 GB ke `/cache`), **0 Storage Permissions** via `MediaStore.Downloads` (`IS_PENDING`), dan APK rilis ramping (**~5–8 MB**). |
-| **Zero-Temp Folder Streaming** | Mengirim folder besar langsung via *Directory Manifest* tanpa membuat file `.zip` sementara di disk (`0 byte` pemakaian storage ekstra), otomatis melewati kompresi untuk media/arsip (`.mp4`, `.jpg`, `.apk`, `.zip`). |
-| **Zero-Cost, 0ms Cold-Start Signaling** | Menggunakan **Cloudflare Workers + Durable Objects (WebSocket Hibernation)** dengan pola *Disconnect-After-Handshake* (< 1 KB SDP/ICE, otomatis putus dalam ~2 detik setelah kanal P2P tersambung). |
+| **Scan QR Sekali (`v=2` Permanent Pairing)** | Pertukaran sidik jari **Ed25519 SPKI** + kunci **256-bit CSPRNG** dalam 1 detik lewat kamera Android (`CameraX` Y-plane `< 2 ms/frame`) atau terminal Unicode QR (`lindrop pair-qr`). |
+| **Hybrid SmartSend (Online P2P + Offline E2EE)** | Saat kedua perangkat aktif di Wi-Fi $\rightarrow$ langsung **mTLS 1.3 LAN P2P** (**60–110+ MB/s**, 0 pemakaian cloud). Saat perangkat tujuan **mati** $\rightarrow$ streaming per-chunk 2 MiB terenkripsi **`ChaCha20-Poly1305`** ke Cloudflare R2 Free Tier (server 100% buta terhadap isi & nama file) atau antrean disk `Outbox` untuk file raksasa (> 256 MiB). |
+| **Shared Engine (`lindrop-core`)** | Ditulis dalam **Rust** tanpa Garbage Collector. Pemakaian memori **konstan `O(1)`** (~2–4 MB buffer stream) baik untuk file 2 MB maupun ISO puluhan GB. |
+| **Linux Desktop (`Split Daemon + GTK4`)** | **`lindropd`** berjalan ringan (**< 8 MB RAM**). Jendela **`lindrop-gtk`** (GTK4 + Libadwaita, Wayland & X11 Drag-and-Drop + penampil QR PNG murni Rust) keluar penuh (**0 MB GUI RAM**) saat ditutup, dilengkapi **`lindrop` CLI** (< 2 ms startup). |
+| **Android Native (`Kotlin + Compose`)** | **Instant Share Sheet** (< 200 ms translucent `ModalBottomSheet` yang tetap menampilkan Laptop Anda meski Laptop sedang mati!), **Zero-Copy Streaming** langsung dari kernel `ParcelFileDescriptor`, **0 Storage Permissions** via `MediaStore.Downloads` (`IS_PENDING`), dan APK rilis ramping (**~4 MB**). |
+
+---
+
+## Cara Pakai Cepat (Scan QR Sekali Selamanya)
+
+1. **(Opsional, untuk Kirim Saat Keduanya Mati Beda Waktu)** Deploy server gratis Rp 0 di akun Cloudflare Anda sekali saja:
+   ```bash
+   cd signaling
+   npx wrangler r2 bucket create lindrop-mailbox
+   npx wrangler deploy
+   ```
+   Simpan URL Worker tersebut (`https://lindrop-signaling.<akun>.workers.dev`) di kolom **Simpan Cloud** pada LinDrop Linux (atau `lindrop mailbox https://...`).
+2. **Klik "Tampilkan Kode QR"** di LinDrop Linux (atau jalankan `lindrop pair-qr` di terminal).
+3. **Buka LinDrop di Android $\rightarrow$ Tab "Pasangkan QR" $\rightarrow$ Scan Kode QR.** *(URL Cloud otomatis ikut tersalin ke HP lewat QR tanpa perlu diketik ulang!)*
+4. **Selesai Selamanya!** Sekarang kapan pun Anda kirim file dari HP (meski Laptop sedang mati total di dalam tas), file tetap terkirim dan otomatis masuk ke `~/Downloads/LinDrop` begitu LinDrop dibuka di Laptop!
 
 ---
 
@@ -23,69 +41,46 @@ LinDrop dibangun khusus untuk *Linux Power User* yang menginginkan transfer file
 ```text
 LinDrop/
 ├── docs/
-│   ├── PRD.md                  # Product Requirement Document v2.0 (Finalized)
+│   ├── PRD.md                  # Product Requirement Document
 │   ├── ARCHITECTURE.md         # Blueprint Teknis, Anggaran RAM/Baterai, & Zero-Copy Pipeline
-│   └── PROTOCOL.md             # Spesifikasi Wire Protocol, Unified QR, & IPC
+│   └── PROTOCOL.md             # Spesifikasi Wire Protocol, QR Pairing, & E2EE Mailbox
 ├── crates/
-│   ├── lindrop-core/           # Shared Rust Core (Manifest, Backpressure, Progress 10Hz, Trust, IPC)
-│   ├── lindropd/               # Headless Linux Background Daemon ($XDG_RUNTIME_DIR/lindrop.sock)
-│   ├── lindrop-cli/            # Fast Linux CLI (`lindrop status | devices | pair | send | clip`)
-│   ├── lindrop-gtk/            # On-Demand GTK4 + Libadwaita UI (Wayland/X11 Drag & Drop)
-│   └── lindrop-ffi/            # Android JNI / C-ABI Zero-Copy FileDescriptor Bridge
-├── android/                    # Proyek Android Native (Kotlin + Jetpack Compose Material 3)
-├── signaling/                  # Cloudflare Worker + Durable Object Ephemeral Signaling
-└── packaging/linux/            # systemd user service (MemoryMax=48M) & .desktop launcher
+│   ├── lindrop-core/           # Shared Rust Core (QR, E2EE Mailbox ChaCha20-Poly1305, Outbox, mTLS)
+│   ├── lindropd/               # Headless Linux Daemon ($XDG_RUNTIME_DIR/lindrop.sock)
+│   ├── lindrop-cli/            # Fast Linux CLI (`lindrop pair-qr | sync | send | clip | mailbox`)
+│   ├── lindrop-gtk/            # On-Demand GTK4 + Libadwaita UI (Wayland/X11 Drag & Drop + QR)
+│   └── lindrop-ffi/            # Android JNI Zero-Copy FileDescriptor + Offline E2EE Bridge
+├── android/                    # Proyek Android Native (Kotlin + Jetpack Compose + CameraX QR)
+├── signaling/                  # Cloudflare Worker + Durable Object + R2 E2EE Offline Mailbox
+└── packaging/linux/            # AppImage builder, systemd user service & .desktop launcher
 ```
 
 ---
 
-## Panduan Build Cepat
+## Panduan Build & Rilis Otomatis
 
-### 1. Linux Daemon, CLI, & GTK4 UI (Rust Workspace)
-Pastikan paket pengembangan GTK4 & Libadwaita tersedia di distro Anda (hanya diperlukan untuk `lindrop-gtk`):
+### 1. Linux Daemon, CLI, & GTK4 UI
 ```bash
-# Ubuntu / Debian: sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev
-# Arch Linux:      sudo pacman -S base-devel gtk4 libadwaita
-# Fedora:          sudo dnf install gcc pkg-config gtk4-devel libadwaita-devel
-
-# Build seluruh komponen Linux dalam mode release teroptimasi (LTO + stripped)
 cargo build --release -p lindropd -p lindrop-cli -p lindrop-gtk
-
-# Paketkan sebagai AppImage portabel atau Flatpak terisolasi
 ./packaging/linux/build-appimage.sh
-flatpak-builder --user --install --force-clean build-flatpak packaging/linux/io.github.indrawan007.LinDrop.yml
 ```
 
-### 2. Android Native + JNI Core (`android/` & `lindrop-ffi`)
+### 2. Android Native + JNI Core
 ```bash
-# Kompilasi shared library Rust (.so) untuk Android ARM64
 cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p lindrop-ffi
-
-# Build APK Rilis (R8 Full Mode + ABI Split)
 cd android && ./gradlew assembleRelease
 ```
 
-### 3. Ephemeral Signaling Server (`signaling/`)
+### 3. Cloudflare Signaling + R2 Encrypted Mailbox (`signaling/`)
 ```bash
 cd signaling
-npm test            # Jalankan pengujian kebijakan kuota & frame signaling
-npx wrangler deploy # Deploy ke Cloudflare Workers Free Plan
+npm test
+npx wrangler r2 bucket create lindrop-mailbox
+npx wrangler deploy
 ```
 
 ### 4. Rilis Otomatis GitHub Releases (`.AppImage` & `.apk`)
-Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) secara otomatis mengompilasi dan mempublikasikan berkas siap unduh ke halaman **GitHub Releases** (`LinDrop-<ver>-x86_64.AppImage`, `LinDrop-<ver>-linux-x86_64.tar.gz`, `LinDrop-<ver>-android-arm64-v8a.apk`, `LinDrop-<ver>-android-universal.apk`, dan `SHA256SUMS.txt`):
 ```bash
-# Opsi A: Otomatis saat push tag versi
-git tag v0.1.0
-git push origin v0.1.0
-
-# Opsi B: Klik manual lewat tab GitHub Actions -> "Release (.AppImage & .apk)" -> "Run workflow"
+git tag v0.2.0
+git push origin v0.2.0
 ```
-> **Opsional (Signing Keystore Kustom Android):** Tanpa konfigurasi rahasia apapun, workflow rilis sudah otomatis menghasilkan APK bertanda tangan yang langsung bisa diinstal di ponsel Android. Untuk menandatangani dengan keystore produksi pribadi, tambahkan *Repository Secrets*: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, dan `ANDROID_KEY_PASSWORD`.
-
----
-
-## Dokumentasi Lengkap
-- [**Product Requirement Document (PRD v2.0)**](docs/PRD.md)
-- [**Arsitektur Teknis & Manajemen Resource**](docs/ARCHITECTURE.md)
-- [**Spesifikasi Wire Protocol & Unified QR**](docs/PROTOCOL.md)

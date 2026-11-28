@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use lindrop_core::ipc::{
     default_unix_socket_path, IpcRequest, IpcResponse, TransferControlAction,
 };
+use lindrop_core::outbox::SmartDeliveryMode;
 use lindrop_core::progress::TransferState;
+use lindrop_core::qr::render_qr_unicode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -38,9 +40,20 @@ fn main() -> ExitCode {
             session_id,
             file_count,
             total_bytes,
+            delivery_mode,
         }) if follow_send => {
+            let mode_label = match delivery_mode {
+                Some(SmartDeliveryMode::DirectLanP2p) => "Langsung P2P Wi-Fi/LAN (Kecepatan Penuh)",
+                Some(SmartDeliveryMode::EncryptedCloudMailbox) => {
+                    "Kotak Surat E2EE Offline (Otomatis masuk saat penerima dibuka)"
+                }
+                Some(SmartDeliveryMode::LocalDiskOutbox) => {
+                    "Antrean Kirim Otomatis (Akan terkirim saat perangkat terhubung)"
+                }
+                None => "Transfer Aktif",
+            };
             println!(
-                "Streaming {file_count} item(s) ({:.2} MiB) [session: {session_id}]",
+                "Mengirim {file_count} item ({:.2} MiB) [{mode_label}] (sesi: {session_id})",
                 (total_bytes as f64) / (1024.0 * 1024.0)
             );
             follow_session_progress(&session_id)
@@ -48,8 +61,8 @@ fn main() -> ExitCode {
         Ok(resp) => render_response(resp),
         Err(err) => {
             eprintln!(
-                "error: failed to connect to lindropd ({}): {err}\n\
-                 hint: start the background daemon with `systemctl --user start lindropd`",
+                "error: gagal terhubung ke lindropd ({}): {err}\n\
+                 tips: jalankan .AppImage atau `lindropd &` terlebih dahulu",
                 default_unix_socket_path().display()
             );
             ExitCode::FAILURE
@@ -61,10 +74,35 @@ fn parse_args(args: &[String]) -> Result<IpcRequest, String> {
     match args[0].as_str() {
         "status" => Ok(IpcRequest::Status),
         "devices" | "peers" => Ok(IpcRequest::ListPeers),
-        "pair" => Ok(IpcRequest::StartPairing),
+        "pair" | "pair-qr" => Ok(IpcRequest::GeneratePermanentQr),
+        "pair-pin" => Ok(IpcRequest::StartPairing),
+        "pair-accept" => {
+            if args.len() < 2 {
+                return Err("usage: lindrop pair-accept <lindrop://pair?v=2&...>".into());
+            }
+            Ok(IpcRequest::AcceptPermanentQr {
+                uri: args[1].clone(),
+            })
+        }
+        "mailbox" => {
+            if args.len() < 2 {
+                return Err("usage: lindrop mailbox <https://worker-url | clear>".into());
+            }
+            let url = if args[1] == "clear" {
+                None
+            } else {
+                Some(args[1].clone())
+            };
+            Ok(IpcRequest::SetMailboxUrl { url })
+        }
+        "sync" => Ok(IpcRequest::SyncOffline),
+        "outbox" => Ok(IpcRequest::OutboxList),
         "send" => {
             if args.len() < 4 || args[1] != "--to" {
-                return Err("usage: lindrop send --to <peer_or_ip:port> <path1> [path2...]".into());
+                return Err(
+                    "usage: lindrop send --to <nama_perangkat|id|ip:port> <path1> [path2...]"
+                        .into(),
+                );
             }
             let peer_id = args[2].clone();
             let paths: Vec<PathBuf> = args[3..].iter().map(PathBuf::from).collect();
@@ -73,8 +111,7 @@ fn parse_args(args: &[String]) -> Result<IpcRequest, String> {
         "clip" => {
             if args.len() < 3 || args[1] != "--to" {
                 return Err(
-                    "usage: lindrop clip --to <peer_or_ip:port> [text] (reads stdin if omitted)"
-                        .into(),
+                    "usage: lindrop clip --to <nama_perangkat|id|ip:port> [text]".into(),
                 );
             }
             let peer_id = args[2].clone();
@@ -174,7 +211,7 @@ fn follow_session_progress(target_session_id: &str) -> ExitCode {
 
             match progress.state {
                 TransferState::Completed => {
-                    println!("\nTransfer complete (BLAKE3 verified).");
+                    println!("\nSelesai (terverifikasi BLAKE3 / tersimpan aman).");
                     return ExitCode::SUCCESS;
                 }
                 TransferState::Failed | TransferState::Cancelled => {
@@ -213,25 +250,38 @@ fn render_response(resp: IpcResponse) -> ExitCode {
             download_dir,
             active_transfers,
             trusted_count,
+            outbox_pending,
+            default_mailbox_url,
         } => {
             println!("LinDrop Daemon v{daemon_version}");
-            println!("  Device Name   : {device_name}");
-            println!("  Ed25519 SHA256: {cert_fingerprint_hex}");
-            println!("  LAN Port      : {listen_port} (mTLS 1.3)");
-            println!("  Downloads     : {}", download_dir.display());
-            println!("  Trusted Peers : {trusted_count}");
-            println!("  Active Jobs   : {active_transfers}");
+            println!("  Nama Perangkat : {device_name}");
+            println!("  Ed25519 SHA256 : {cert_fingerprint_hex}");
+            println!("  Port LAN       : {listen_port} (mTLS 1.3)");
+            println!("  Folder Unduhan : {}", download_dir.display());
+            println!("  Terhubung Tetap: {trusted_count} perangkat");
+            println!("  Antrean Outbox : {outbox_pending} tugas");
+            println!(
+                "  Cloud Mailbox  : {}",
+                default_mailbox_url.unwrap_or_else(|| "(belum diatur — mode LAN + Outbox)".into())
+            );
+            println!("  Transfer Aktif : {active_transfers}");
             ExitCode::SUCCESS
         }
         IpcResponse::Peers { peers } => {
             if peers.is_empty() {
-                println!("No peers currently discovered on LAN.");
+                println!("Belum ada perangkat ditemukan. Jalankan `lindrop pair-qr` untuk memasangkan selamanya!");
             } else {
                 for p in peers {
+                    let status = if p.via_lan {
+                        "ONLINE (LAN)"
+                    } else {
+                        "TERPASANG (Bisa Kirim Saat Mati)"
+                    };
                     println!(
-                        "{:<22} {:<10} {}",
+                        "{:<22} {:<10} {:<32} {}",
                         p.display_name,
                         format!("{:?}", p.platform),
+                        status,
                         p.endpoint.unwrap_or_default()
                     );
                 }
@@ -240,14 +290,72 @@ fn render_response(resp: IpcResponse) -> ExitCode {
         }
         IpcResponse::TrustedPeers { peers } => {
             if peers.is_empty() {
-                println!("Trust store is empty.");
+                println!("Belum ada perangkat terhubung permanen.");
             } else {
                 for p in peers {
                     println!(
-                        "{:<22} auto_accept={:<5} fp={}",
-                        p.display_name, p.auto_accept_files, p.cert_fingerprint_hex
+                        "{:<22} E2EE={} mbx={} fp={}",
+                        p.display_name,
+                        p.shared_secret_hex.is_some(),
+                        p.mailbox_url.as_deref().unwrap_or("-"),
+                        &p.cert_fingerprint_hex[..16]
                     );
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::OutboxJobs { jobs } => {
+            if jobs.is_empty() {
+                println!("Antrean Outbox kosong.");
+            } else {
+                for j in jobs {
+                    println!(
+                        "[{}] -> {} ({:.2} MiB, {} item)",
+                        j.job_id,
+                        j.target_peer_name,
+                        (j.total_bytes as f64) / (1024.0 * 1024.0),
+                        j.paths.len()
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        IpcResponse::PermanentQrReady { uri, .. } => {
+            println!("Scan Kode QR ini sekali dari aplikasi LinDrop di Android (Terhubung Selamanya):\n");
+            if let Ok(qr_art) = render_qr_unicode(&uri) {
+                println!("{qr_art}");
+            }
+            println!("URI Pasangan: {uri}");
+            ExitCode::SUCCESS
+        }
+        IpcResponse::PairAccepted {
+            peer,
+            completed_lan,
+            queued_cloud_ack,
+        } => {
+            println!(
+                "Berhasil terhubung permanen dengan '{}' (LAN={} | CloudAck={})!",
+                peer.display_name, completed_lan, queued_cloud_ack
+            );
+            ExitCode::SUCCESS
+        }
+        IpcResponse::SyncResult {
+            downloaded_files,
+            received_clipboards,
+            newly_paired,
+            flushed_outbox_jobs,
+            pending_outbox_jobs,
+        } => {
+            println!(
+                "Sinkronisasi selesai: {} file masuk, {} clipboard, {} pasangan baru, {} antrean terkirim ({} menunggu).",
+                downloaded_files.len(),
+                received_clipboards,
+                newly_paired.len(),
+                flushed_outbox_jobs,
+                pending_outbox_jobs
+            );
+            for f in downloaded_files {
+                println!("  + {}", f.display());
             }
             ExitCode::SUCCESS
         }
@@ -260,8 +368,9 @@ fn render_response(resp: IpcResponse) -> ExitCode {
             session_id,
             file_count,
             total_bytes,
+            ..
         } => {
-            println!("Queued transfer {session_id}: {file_count} file(s), {total_bytes} bytes");
+            println!("Transfer dijadwalkan {session_id}: {file_count} file, {total_bytes} byte");
             ExitCode::SUCCESS
         }
         IpcResponse::Ack => {
@@ -281,15 +390,17 @@ fn render_response(resp: IpcResponse) -> ExitCode {
 
 fn print_usage() {
     println!(
-        "lindrop — Fast Linux-Android Direct File & Clipboard Transfer\n\n\
-         USAGE:\n\
-         \x20 lindrop status                              Show daemon, Ed25519 identity & resource info\n\
-         \x20 lindrop devices                             List discovered LAN peers\n\
-         \x20 lindrop pair                                Generate 6-digit PIN & Unified QR URI\n\
-         \x20 lindrop send --to <peer|ip:port> <paths...> Stream files/folders with live progress\n\
-         \x20 lindrop clip --to <peer|ip:port> [text]     Send text or piped stdin to Android\n\
-         \x20 lindrop pause|resume|cancel <session_id>    Control an active transfer\n\
-         \x20 lindrop trust list|add|remove ...           Manage Ed25519 trusted devices\n\
-         \x20 lindrop watch                               Stream live 10 Hz NDJSON events"
+        "lindrop — Transfer File & Clipboard Cepat Linux ↔ Android (P2P + Offline E2EE)\n\n\
+         PENGGUNAAN:\n\
+         \x20 lindrop pair-qr                             Tampilkan Kode QR Pasangan Permanen di terminal\n\
+         \x20 lindrop pair-accept <lindrop://pair?v=2..>  Terima URI QR dari perangkat lain\n\
+         \x20 lindrop sync                                Tarik file offline dari Cloud E2EE & kirim Outbox\n\
+         \x20 lindrop send --to <nama|id|ip> <berkas...>  Kirim berkas/folder (otomatis P2P atau Offline E2EE)\n\
+         \x20 lindrop clip --to <nama|id|ip> [teks]       Kirim teks clipboard (mendukung mode offline)\n\
+         \x20 lindrop mailbox <https://worker-url|clear>  Atur URL Cloudflare R2 Encrypted Mailbox\n\
+         \x20 lindrop devices                             Daftar perangkat LAN & perangkat terhubung tetap\n\
+         \x20 lindrop outbox                              Lihat antrean berkas tertunda\n\
+         \x20 lindrop status                              Info daemon, identitas Ed25519 & kuota\n\
+         \x20 lindrop trust list|remove ...               Kelola perangkat terpercaya"
     );
 }
