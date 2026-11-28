@@ -29,9 +29,12 @@ install -Dm644 "${ROOT_DIR}/packaging/linux/io.github.indrawan007.LinDrop.deskto
 
 install -Dm644 "${ROOT_DIR}/packaging/linux/io.github.indrawan007.LinDrop.svg" \
   "${APP_DIR}/usr/share/icons/hicolor/scalable/apps/io.github.indrawan007.LinDrop.svg"
-install -Dm644 "${ROOT_DIR}/packaging/linux/io.github.indrawan007.LinDrop.svg" \
-  "${APP_DIR}/io.github.indrawan007.LinDrop.svg"
-ln -sf "io.github.indrawan007.LinDrop.svg" "${APP_DIR}/.DirIcon"
+install -Dm644 "${ROOT_DIR}/packaging/linux/io.github.indrawan007.LinDrop.png" \
+  "${APP_DIR}/usr/share/icons/hicolor/256x256/apps/io.github.indrawan007.LinDrop.png"
+install -Dm644 "${ROOT_DIR}/packaging/linux/io.github.indrawan007.LinDrop.png" \
+  "${APP_DIR}/io.github.indrawan007.LinDrop.png"
+install -Dm644 "${ROOT_DIR}/packaging/linux/io.github.indrawan007.LinDrop.png" \
+  "${APP_DIR}/.DirIcon"
 
 install -Dm644 "${ROOT_DIR}/packaging/linux/io.github.indrawan007.LinDrop.metainfo.xml" \
   "${APP_DIR}/usr/share/metainfo/io.github.indrawan007.LinDrop.metainfo.xml"

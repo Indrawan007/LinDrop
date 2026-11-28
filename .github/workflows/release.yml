@@ -90,7 +90,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -101,8 +101,10 @@ jobs:
 
       - name: Install prebuilt cargo-ndk v4.1.2
         run: |
+          mkdir -p /tmp/cargo-ndk-extract "$HOME/.cargo/bin"
           curl -fsSL https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2.tgz \
-            | tar -xz -C "$HOME/.cargo/bin"
+            | tar -xz -C /tmp/cargo-ndk-extract
+          find /tmp/cargo-ndk-extract -type f -name cargo-ndk -exec install -Dm755 {} "$HOME/.cargo/bin/cargo-ndk" \;
           cargo ndk --version
 
       - uses: Swatinem/rust-cache@v2
