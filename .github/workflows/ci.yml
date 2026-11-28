@@ -5,9 +5,6 @@ on:
     branches: ["main", "arena/**"]
   pull_request:
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   rust-linux:
     name: Rust Core, Daemon, CLI & GTK4 UI
@@ -22,19 +19,28 @@ jobs:
           sudo apt-get install -y pkg-config libgtk-4-dev libadwaita-1-dev
       - name: Check & Build Full Workspace (Release LTO)
         run: |
-          set -o pipefail
-          if ! cargo build --workspace --release 2>&1 | tee /tmp/cargo-build.log; then
-            ERR_SUMMARY="$(grep -E '^error' -A 3 /tmp/cargo-build.log | head -n 20 | tr '\n' ' ')"
-            echo "::error title=CargoBuild::${ERR_SUMMARY}"
-            exit 1
+          set +e
+          cargo build --workspace --release --color=never > /tmp/cargo-build.log 2>&1
+          RC=$?
+          cat /tmp/cargo-build.log
+          if [ "$RC" -ne 0 ]; then
+            ERR_MSG="$(grep -E '^error' -A 5 /tmp/cargo-build.log | head -n 30 | tr '\n\r%' '   ')"
+            if [ -z "$ERR_MSG" ]; then
+              ERR_MSG="$(tail -n 30 /tmp/cargo-build.log | tr '\n\r%' '   ')"
+            fi
+            echo "::error file=Cargo.toml,line=1,title=CargoBuild::${ERR_MSG}"
+            exit "$RC"
           fi
       - name: Run Core, mTLS & WebRTC Backpressure E2E Tests
         run: |
-          set -o pipefail
-          if ! cargo test -p lindrop-core 2>&1 | tee /tmp/cargo-test.log; then
-            ERR_SUMMARY="$(tail -n 25 /tmp/cargo-test.log | tr '\n' ' ')"
-            echo "::error title=CargoTest::${ERR_SUMMARY}"
-            exit 1
+          set +e
+          cargo test -p lindrop-core --color=never > /tmp/cargo-test.log 2>&1
+          RC=$?
+          cat /tmp/cargo-test.log
+          if [ "$RC" -ne 0 ]; then
+            ERR_MSG="$(tail -n 35 /tmp/cargo-test.log | tr '\n\r%' '   ')"
+            echo "::error file=Cargo.toml,line=1,title=CargoTest::${ERR_MSG}"
+            exit "$RC"
           fi
 
   signaling-worker:
