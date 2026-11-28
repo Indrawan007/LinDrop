@@ -1,0 +1,40 @@
+app-id: io.github.indrawan007.LinDrop
+runtime: org.gnome.Platform
+runtime-version: "47"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: lindrop-gtk
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Scoped strictly to Downloads/LinDrop (XDG FileChooser Portal handles arbitrary outgoing files!)
+  - --filesystem=xdg-download/LinDrop:create
+  # Allow Unix Domain Socket IPC with host/sandboxed lindropd
+  - --filesystem=xdg-run/lindrop.sock:create
+  # System Avahi mDNS discovery without UDP 5353 port conflicts
+  - --system-talk-name=org.freedesktop.Avahi
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/lindrop/cargo
+
+modules:
+  - name: lindrop
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline -p lindropd -p lindrop-cli -p lindrop-gtk
+      - install -Dm755 target/release/lindropd /app/bin/lindropd
+      - install -Dm755 target/release/lindrop /app/bin/lindrop
+      - install -Dm755 target/release/lindrop-gtk /app/bin/lindrop-gtk
+      - install -Dm644 packaging/linux/io.github.indrawan007.LinDrop.desktop /app/share/applications/io.github.indrawan007.LinDrop.desktop
+      - install -Dm644 packaging/linux/io.github.indrawan007.LinDrop.svg /app/share/icons/hicolor/scalable/apps/io.github.indrawan007.LinDrop.svg
+      - install -Dm644 packaging/linux/io.github.indrawan007.LinDrop.metainfo.xml /app/share/metainfo/io.github.indrawan007.LinDrop.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..

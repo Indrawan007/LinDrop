@@ -1,0 +1,12 @@
+{
+  "name": "lindrop-signaling",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-cost, 0ms cold-start WebRTC signaling server on Cloudflare Workers + Durable Objects (WebSocket Hibernation)",
+  "scripts": {
+    "test": "node --test test/signaling.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}

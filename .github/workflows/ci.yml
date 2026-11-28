@@ -1,0 +1,121 @@
+name: LinDrop CI
+
+on:
+  push:
+    branches: ["main", "arena/**"]
+  pull_request:
+
+jobs:
+  rust-linux:
+    name: Linux Rust Core, GTK4 UI & .AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GTK4, Libadwaita & appimagetool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-4-dev libadwaita-1-dev file
+          sudo curl -fsSL \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            -o /usr/local/bin/appimagetool
+          sudo chmod +x /usr/local/bin/appimagetool
+      - name: Check & Build Full Workspace (Release LTO)
+        run: |
+          set +e
+          cargo build --workspace --release --color=never > /tmp/cargo-build.log 2>&1
+          RC=$?
+          cat /tmp/cargo-build.log
+          if [ "$RC" -ne 0 ]; then
+            ERR_MSG="$(grep -E '^error' -A 5 /tmp/cargo-build.log | head -n 30 | tr '\n\r%' '   ')"
+            if [ -z "$ERR_MSG" ]; then
+              ERR_MSG="$(tail -n 30 /tmp/cargo-build.log | tr '\n\r%' '   ')"
+            fi
+            echo "::error file=Cargo.toml,line=1,title=CargoBuild::${ERR_MSG}"
+            exit "$RC"
+          fi
+      - name: Verify Portable .AppImage Packaging
+        run: |
+          SKIP_CARGO_BUILD=1 ./packaging/linux/build-appimage.sh
+          test -x target/LinDrop-x86_64.AppImage
+          ls -lh target/LinDrop-x86_64.AppImage
+      - name: Run Core, mTLS & WebRTC Backpressure E2E Tests
+        run: |
+          set +e
+          cargo test -p lindrop-core --color=never > /tmp/cargo-test.log 2>&1
+          RC=$?
+          cat /tmp/cargo-test.log
+          if [ "$RC" -ne 0 ]; then
+            ERR_MSG="$(tail -n 35 /tmp/cargo-test.log | tr '\n\r%' '   ')"
+            echo "::error file=Cargo.toml,line=1,title=CargoTest::${ERR_MSG}"
+            exit "$RC"
+          fi
+
+  android-apk:
+    name: Android Native .apk (Compose + Rust JNI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Install prebuilt cargo-ndk v4.1.2
+        run: |
+          mkdir -p /tmp/cargo-ndk-extract "$HOME/.cargo/bin"
+          curl -fsSL https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2.tgz \
+            | tar -xz -C /tmp/cargo-ndk-extract
+          find /tmp/cargo-ndk-extract -type f -name cargo-ndk -exec install -Dm755 {} "$HOME/.cargo/bin/cargo-ndk" \;
+          cargo ndk --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ci
+      - name: Cross-compile `lindrop-ffi` (.so) via cargo-ndk
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          set +e
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o android/app/src/main/jniLibs \
+            build --release -p lindrop-ffi --color=never > /tmp/ndk-build.log 2>&1
+          RC=$?
+          cat /tmp/ndk-build.log
+          if [ "$RC" -ne 0 ]; then
+            ERR_MSG="$(tail -n 30 /tmp/ndk-build.log | tr '\n\r%' '   ')"
+            echo "::error file=crates/lindrop-ffi/Cargo.toml,line=1,title=CargoNdk::${ERR_MSG}"
+            exit "$RC"
+          fi
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Assemble Signed R8 Release APKs
+        working-directory: android
+        run: |
+          set +e
+          gradle assembleRelease --no-daemon --console=plain > /tmp/gradle-build.log 2>&1
+          RC=$?
+          cat /tmp/gradle-build.log
+          if [ "$RC" -ne 0 ]; then
+            ERR_MSG="$(grep -E '(^e: |FAILURE:|What went wrong)' -A 6 /tmp/gradle-build.log | head -n 30 | tr '\n\r%' '   ')"
+            if [ -z "$ERR_MSG" ]; then
+              ERR_MSG="$(tail -n 35 /tmp/gradle-build.log | tr '\n\r%' '   ')"
+            fi
+            echo "::error file=android/app/build.gradle.kts,line=1,title=GradleApk::${ERR_MSG}"
+            exit "$RC"
+          fi
+          ls -lh app/build/outputs/apk/release/*.apk
+
+  signaling-worker:
+    name: Zero-Cost Signaling Policy Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Signaling Tests
+        working-directory: signaling
+        run: npm test

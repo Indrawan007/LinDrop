@@ -1,0 +1,14 @@
+[package]
+name = "lindrop-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sub-5ms Linux CLI client for LinDrop communicating over Unix Domain Socket"
+
+[[bin]]
+name = "lindrop"
+path = "src/main.rs"
+
+[dependencies]
+lindrop-core = { path = "../lindrop-core" }
+serde_json.workspace = true

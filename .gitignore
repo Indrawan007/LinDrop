@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Node / Cloudflare Worker
+signaling/node_modules/
+signaling/.wrangler/
+signaling/dist/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

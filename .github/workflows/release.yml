@@ -1,0 +1,220 @@
+name: Release (.AppImage & .apk)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag version (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-appimage:
+    name: Build Linux x86_64 (.AppImage & .tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+
+      - name: Install GTK4, Libadwaita & appimagetool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-4-dev libadwaita-1-dev file
+          sudo curl -fsSL \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            -o /usr/local/bin/appimagetool
+          sudo chmod +x /usr/local/bin/appimagetool
+
+      - name: Build Release Binaries & Pack .AppImage
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+          cargo build --release -p lindropd -p lindrop-cli -p lindrop-gtk
+
+          SKIP_CARGO_BUILD=1 OUT_APPIMAGE="${PWD}/dist/LinDrop-${VER}-x86_64.AppImage" \
+            ./packaging/linux/build-appimage.sh
+
+          # Also bundle standalone systemd/CLI tarball for minimal/headless Linux setups
+          STAGE="target/lindrop-${VER}-linux-x86_64"
+          mkdir -p "${STAGE}"
+          cp target/release/lindropd target/release/lindrop target/release/lindrop-gtk "${STAGE}/"
+          cp packaging/linux/lindropd.service \
+             packaging/linux/io.github.indrawan007.LinDrop.desktop \
+             packaging/linux/io.github.indrawan007.LinDrop.svg \
+             README.md "${STAGE}/"
+          tar -C target -czf "dist/LinDrop-${VER}-linux-x86_64.tar.gz" "lindrop-${VER}-linux-x86_64"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+  build-android-apk:
+    name: Build Android Native (.apk + Rust JNI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install prebuilt cargo-ndk v4.1.2
+        run: |
+          mkdir -p /tmp/cargo-ndk-extract "$HOME/.cargo/bin"
+          curl -fsSL https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2.tgz \
+            | tar -xz -C /tmp/cargo-ndk-extract
+          find /tmp/cargo-ndk-extract -type f -name cargo-ndk -exec install -Dm755 {} "$HOME/.cargo/bin/cargo-ndk" \;
+          cargo ndk --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-jni-release
+
+      - name: Cross-compile Rust `lindrop-ffi` (.so) for Android ABIs
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o android/app/src/main/jniLibs \
+            build --release -p lindrop-ffi
+          find android/app/src/main/jniLibs -type f -exec ls -lh {} +
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Prepare optional production keystore from GitHub Secrets
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_B64}" ]; then
+            echo "${KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/release.keystore"
+            echo "path=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Assemble R8-Optimized Signed Release APKs
+        working-directory: android
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+          LINDROP_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          LINDROP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LINDROP_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          LINDROP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease --no-daemon -PversionName="${VER}"
+          mkdir -p ../dist
+          cp app/build/outputs/apk/release/*arm64-v8a*.apk "../dist/LinDrop-${VER}-android-arm64-v8a.apk"
+          cp app/build/outputs/apk/release/*armeabi-v7a*.apk "../dist/LinDrop-${VER}-android-armeabi-v7a.apk"
+          cp app/build/outputs/apk/release/*x86_64*.apk "../dist/LinDrop-${VER}-android-x86_64.apk"
+          cp app/build/outputs/apk/release/*universal*.apk "../dist/LinDrop-${VER}-android-universal.apk"
+          ls -lh ../dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: dist/*.apk
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [build-linux-appimage, build-android-apk]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built Linux & Android assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref_name }}
+          IS_PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          PRERELEASE_FLAG=""
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" << EOF
+          ## Unduhan Siap Pakai — LinDrop ${RAW_TAG}
+
+          ### Linux Desktop (x86_64 — Wayland & X11)
+          - **\`LinDrop-${RAW_TAG#v}-x86_64.AppImage\`** *(Direkomendasikan — Portabel, langsung jalan tanpa instalasi)*:
+            \`\`\`bash
+            chmod +x LinDrop-${RAW_TAG#v}-x86_64.AppImage
+            ./LinDrop-${RAW_TAG#v}-x86_64.AppImage
+            \`\`\`
+          - **\`LinDrop-${RAW_TAG#v}-linux-x86_64.tar.gz\`**: Berisi binary terpisah (\`lindropd\`, \`lindrop\` CLI, \`lindrop-gtk\`) + unit \`lindropd.service\` untuk instalasi \`systemd --user\`.
+
+          ### Android 10+ (Kotlin Compose + Native Rust Core)
+          - **\`LinDrop-${RAW_TAG#v}-android-arm64-v8a.apk\`** *(Direkomendasikan untuk hampir semua HP Android modern — ukuran paling ramping ~5–8 MB)*.
+          - **\`LinDrop-${RAW_TAG#v}-android-universal.apk\`** *(Kompatibel semua arsitektur: ARM64, ARMv7, dan Emulator x86_64)*.
+
+          ### Verifikasi Integritas
+          Cocokkan checksum unduhan menggunakan \`sha256sum -c SHA256SUMS.txt\`.
+          EOF
+
+          # Create tag on target commit if triggered manually via workflow_dispatch
+          if gh release view "${RAW_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RAW_TAG}" * --clobber
+          else
+            gh release create "${RAW_TAG}" * \
+              --target "${GITHUB_SHA}" \
+              --title "LinDrop ${RAW_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --generate-notes \
+              ${PRERELEASE_FLAG}
+          fi
