@@ -1,0 +1,18 @@
+[package]
+name = "lindropd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lightweight (<8 MB RAM) Linux background daemon for LinDrop"
+
+[[bin]]
+name = "lindropd"
+path = "src/main.rs"
+
+[dependencies]
+lindrop-core = { path = "../lindrop-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

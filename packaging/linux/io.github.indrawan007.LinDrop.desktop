@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LinDrop
+GenericName=Linux-Android File Drop
+Comment=Fast, zero-bloat wireless file & clipboard transfer between Linux and Android
+Exec=lindrop-gtk
+Icon=folder-publicshare
+Terminal=false
+Categories=Network;FileTransfer;Utility;GTK;
+Keywords=Android;Share;Transfer;P2P;LAN;Drop;
+StartupNotify=true

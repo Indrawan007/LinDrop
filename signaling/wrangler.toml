@@ -1,0 +1,12 @@
+name = "lindrop-signaling"
+main = "src/index.mjs"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "PAIRING_ROOMS", class_name = "PairingRoomDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PairingRoomDO"]
