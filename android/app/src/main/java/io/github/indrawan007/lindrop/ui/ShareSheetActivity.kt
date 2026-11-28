@@ -16,20 +16,28 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.indrawan007.lindrop.core.LinDropNative
+import io.github.indrawan007.lindrop.core.PairedPeer
 import io.github.indrawan007.lindrop.discovery.ForegroundLanDiscovery
 import io.github.indrawan007.lindrop.service.TransferForegroundService
 import io.github.indrawan007.lindrop.ui.theme.LinDropTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Instant Translucent Share Sheet Target (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`).
  *
- * Launches in ~120-180ms directly over Gallery/File Manager without booting a heavy secondary VM,
- * then hands off URI grants directly to [TransferForegroundService] (`ParcelFileDescriptor` zero-copy)
- * and immediately finishes the sheet Activity (`0 MB` lingering UI overhead).
+ * Shows permanently paired Linux PCs IMMEDIATELY (`< 150 ms`) even when the PC is powered OFF!
+ * Tapping a paired PC sends directly over Wi-Fi if awake, or encrypts E2EE into the offline
+ * mailbox so it arrives automatically next time the PC opens LinDrop.
  */
 class ShareSheetActivity : ComponentActivity() {
 
@@ -49,9 +57,16 @@ class ShareSheetActivity : ComponentActivity() {
 
         setContent {
             LinDropTheme {
-                val peers by lanDiscovery.observePeers().collectAsStateWithLifecycle(
+                var pairedPeers by remember { mutableStateOf<List<PairedPeer>>(emptyList()) }
+                val lanPeers by lanDiscovery.observePeers().collectAsStateWithLifecycle(
                     initialValue = emptyList()
                 )
+
+                LaunchedEffect(Unit) {
+                    pairedPeers = withContext(Dispatchers.IO) {
+                        LinDropNative.listPairedPeers(this@ShareSheetActivity)
+                    }
+                }
 
                 ModalBottomSheet(onDismissRequest = { finish() }) {
                     Column(
@@ -61,37 +76,74 @@ class ShareSheetActivity : ComponentActivity() {
                     ) {
                         Text(
                             text = if (sharedUris.isNotEmpty())
-                                "Send ${sharedUris.size} item(s) to Linux"
+                                "Kirim ${sharedUris.size} berkas via LinDrop"
                             else
-                                "Send Clipboard / Link to Linux",
+                                "Kirim Teks / Tautan via LinDrop",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(Modifier.height(12.dp))
 
-                        if (peers.isEmpty()) {
+                        // 1. Permanently paired devices (available 24/7 even when powered OFF!)
+                        pairedPeers.forEach { paired ->
+                            val liveMatch = lanPeers.firstOrNull {
+                                it.serviceName.equals(paired.displayName, ignoreCase = true)
+                            }
+                            val liveEp = liveMatch?.let { "${it.hostAddress}:${it.port}" }.orEmpty()
+                            val subtitle = when {
+                                liveMatch != null -> "Online di Wi-Fi • Langsung P2P Cepat"
+                                paired.hasCloudMailbox -> "Sedang Mati • Titip E2EE (Masuk saat dibuka)"
+                                else -> "Sedang Mati • Antrean Otomatis"
+                            }
+
+                            ListItem(
+                                headlineContent = { Text(paired.displayName) },
+                                supportingContent = { Text(subtitle) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        TransferForegroundService.startTransfer(
+                                            context = this@ShareSheetActivity,
+                                            peerHost = paired.peerFp,
+                                            uris = sharedUris,
+                                            sharedText = sharedText,
+                                            liveLanEndpoint = liveEp,
+                                        )
+                                        finish()
+                                    }
+                            )
+                        }
+
+                        // 2. Any unpaired nearby LAN devices
+                        val unpairedLan = lanPeers.filter { lp ->
+                            pairedPeers.none { pp ->
+                                pp.displayName.equals(lp.serviceName, ignoreCase = true)
+                            }
+                        }
+                        unpairedLan.forEach { peer ->
+                            ListItem(
+                                headlineContent = { Text(peer.serviceName) },
+                                supportingContent = { Text("${peer.hostAddress}:${peer.port} (Wi-Fi)") },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        TransferForegroundService.startTransfer(
+                                            context = this@ShareSheetActivity,
+                                            peerHost = "${peer.hostAddress}:${peer.port}",
+                                            uris = sharedUris,
+                                            sharedText = sharedText,
+                                            liveLanEndpoint = "${peer.hostAddress}:${peer.port}",
+                                        )
+                                        finish()
+                                    }
+                            )
+                        }
+
+                        if (pairedPeers.isEmpty() && unpairedLan.isEmpty()) {
                             Text(
-                                text = "Searching for Linux workstations on Wi-Fi...",
+                                text = "Mencari perangkat di Wi-Fi... (Buka aplikasi LinDrop & Scan QR sekali agar perangkat selalu muncul di sini walau sedang mati!)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                        } else {
-                            peers.forEach { peer ->
-                                ListItem(
-                                    headlineContent = { Text(peer.serviceName) },
-                                    supportingContent = { Text("${peer.hostAddress}:${peer.port}") },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            TransferForegroundService.startTransfer(
-                                                context = this@ShareSheetActivity,
-                                                peerHost = "${peer.hostAddress}:${peer.port}",
-                                                uris = sharedUris,
-                                                sharedText = sharedText,
-                                            )
-                                            finish()
-                                        }
-                                )
-                            }
                         }
                         Spacer(Modifier.height(24.dp))
                     }

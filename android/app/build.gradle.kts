@@ -7,7 +7,7 @@ plugins {
 val releaseVersionName = (project.findProperty("versionName") as String?)
     ?.removePrefix("v")
     ?.takeIf { it.isNotBlank() }
-    ?: "0.1.0"
+    ?: "0.2.0"
 
 val keystorePath = System.getenv("LINDROP_KEYSTORE_PATH")
 val hasReleaseKeystore = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
@@ -21,7 +21,7 @@ android {
         // API 29 (Android 10+) enables zero-permission MediaStore.Downloads with IS_PENDING
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
+        versionCode = 2
         versionName = releaseVersionName
     }
 
@@ -36,7 +36,6 @@ android {
         }
     }
 
-    // Per-ABI APK splits so arm64 devices never download x86_64/armeabi bloat
     splits {
         abi {
             isEnable = true
@@ -50,8 +49,6 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            // Sign with production keystore if configured in GitHub Secrets,
-            // otherwise fall back to debug signing so GitHub Release APKs are always installable!
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
@@ -80,13 +77,20 @@ android {
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
+    val cameraxVersion = "1.4.0"
+
     implementation(composeBom)
-    implementation(
-        "androidx.core:core-ktx:1.15.0"
-    )
+    implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Lightweight offline Camera QR Scanner (0 Google Play Services lock-in)
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("com.google.zxing:core:3.5.3")
 }

@@ -3,8 +3,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::outbox::{OutboxJob, SmartDeliveryMode};
 use crate::progress::ProgressSnapshot;
 use crate::protocol::{PairingTicket, Platform};
+use crate::qr::PermanentPairQr;
 use crate::trust::TrustedPeer;
 
 /// Resolves the secure per-user runtime Unix Domain Socket path (`0600` permissions):
@@ -45,6 +47,15 @@ pub enum IpcRequest {
     Status,
     ListPeers,
     StartPairing,
+    GeneratePermanentQr,
+    AcceptPermanentQr {
+        uri: String,
+    },
+    SetMailboxUrl {
+        url: Option<String>,
+    },
+    SyncOffline,
+    OutboxList,
     SendFiles {
         peer_id: String,
         paths: Vec<PathBuf>,
@@ -80,6 +91,10 @@ pub enum IpcResponse {
         download_dir: PathBuf,
         active_transfers: usize,
         trusted_count: usize,
+        #[serde(default)]
+        outbox_pending: usize,
+        #[serde(default)]
+        default_mailbox_url: Option<String>,
     },
     Peers {
         peers: Vec<DiscoveredPeerSummary>,
@@ -87,13 +102,34 @@ pub enum IpcResponse {
     TrustedPeers {
         peers: Vec<TrustedPeer>,
     },
+    OutboxJobs {
+        jobs: Vec<OutboxJob>,
+    },
     PairingReady {
         ticket: PairingTicket,
+    },
+    PermanentQrReady {
+        qr: PermanentPairQr,
+        uri: String,
+    },
+    PairAccepted {
+        peer: TrustedPeer,
+        completed_lan: bool,
+        queued_cloud_ack: bool,
+    },
+    SyncResult {
+        downloaded_files: Vec<PathBuf>,
+        received_clipboards: usize,
+        newly_paired: Vec<String>,
+        flushed_outbox_jobs: usize,
+        pending_outbox_jobs: usize,
     },
     TransferQueued {
         session_id: String,
         file_count: usize,
         total_bytes: u64,
+        #[serde(default)]
+        delivery_mode: Option<SmartDeliveryMode>,
     },
     Event {
         progress: ProgressSnapshot,

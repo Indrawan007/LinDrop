@@ -20,12 +20,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Headless Transfer ForegroundService (Android 10–15+).
+ * Headless SmartSend ForegroundService (Android 10–15+).
  *
- * Resource guarantees:
- * - Runs completely independent of Compose UI Activity (`~12-18 MB` RAM if UI is closed).
- * - Acquires `WIFI_MODE_FULL_LOW_LATENCY` + `PARTIAL_WAKE_LOCK` strictly while streaming bytes.
- * - Immediately releases all locks and calls `stopSelf()` the instant transfer completes/cancels.
+ * Streams directly over LAN mTLS 1.3 when the paired Linux PC is online, OR encrypts & stores
+ * into the E2EE Cloudflare R2 Mailbox / persistent Outbox when the Linux PC is powered OFF,
+ * then immediately calls `stopSelf()` (`0%` lingering battery drain).
  */
 class TransferForegroundService : Service() {
 
@@ -46,11 +45,12 @@ class TransferForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val peerHost = intent?.getStringExtra(EXTRA_PEER_HOST).orEmpty()
+        val targetPeerId = intent?.getStringExtra(EXTRA_PEER_HOST).orEmpty()
+        val liveLanEndpoint = intent?.getStringExtra(EXTRA_LIVE_LAN_ENDPOINT).orEmpty()
         val sharedText = intent?.getStringExtra(EXTRA_TEXT)
         val uris = extractUris(intent)
 
-        if (peerHost.isBlank() || (uris.isEmpty() && sharedText.isNullOrBlank())) {
+        if (targetPeerId.isBlank() || (uris.isEmpty() && sharedText.isNullOrBlank())) {
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -59,16 +59,28 @@ class TransferForegroundService : Service() {
         acquireTransferLocks()
 
         serviceScope.launch {
+            var lastMode = 0
             try {
                 if (!sharedText.isNullOrBlank() && uris.isEmpty()) {
-                    LinDropNative.sendClipboardLan(peerHost, sharedText)
+                    lastMode = LinDropNative.smartSendClipboard(
+                        context = this@TransferForegroundService,
+                        targetPeerIdOrHost = targetPeerId,
+                        liveLanEndpoint = liveLanEndpoint,
+                        text = sharedText,
+                    )
                 } else {
                     for (uri in uris) {
-                        LinDropNative.streamContentUriZeroCopy(contentResolver, peerHost, uri)
+                        lastMode = LinDropNative.smartSendContentUri(
+                            context = this@TransferForegroundService,
+                            targetPeerIdOrHost = targetPeerId,
+                            liveLanEndpoint = liveLanEndpoint,
+                            contentUri = uri,
+                        )
                     }
                 }
+                postCompletionNotification(lastMode, if (uris.isNotEmpty()) uris.size else 1)
             } catch (_: Exception) {
-                // Service cleans up deterministically in finally block
+                postCompletionNotification(-1, if (uris.isNotEmpty()) uris.size else 1)
             } finally {
                 releaseLocksAndStop(startId)
             }
@@ -86,8 +98,8 @@ class TransferForegroundService : Service() {
     private fun promoteToForeground(itemCount: Int) {
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("LinDrop — Streaming $itemCount item(s)")
-            .setContentText("Zero-copy P2P transfer in progress")
+            .setContentTitle("LinDrop — Mengirim $itemCount item")
+            .setContentText("Mendeteksi jalur tercepat (LAN P2P / E2EE Offline Mailbox)...")
             .setOngoing(true)
             .build()
 
@@ -100,6 +112,26 @@ class TransferForegroundService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun postCompletionNotification(mode: Int, count: Int) {
+        val (title, body) = when (mode) {
+            1 -> "Terkirim Langsung (Wi-Fi/LAN P2P)" to "$count item berhasil masuk ke perangkat tujuan."
+            2 -> "Tersimpan di Kotak Surat E2EE" to "Perangkat tujuan sedang mati — $count item otomatis masuk saat ia dibuka!"
+            3 -> "Masuk Antrean Kirim Otomatis" to "Perangkat tujuan sedang mati — $count item akan terkirim saat terhubung."
+            else -> "Gagal Mengirim" to "Pastikan perangkat sudah dipasangkan via QR."
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val doneNotif = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(
+                if (mode > 0) android.R.drawable.stat_sys_upload_done
+                else android.R.drawable.stat_notify_error
+            )
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(NOTIFICATION_ID + 10, doneNotif)
     }
 
     private fun acquireTransferLocks() {
@@ -118,7 +150,6 @@ class TransferForegroundService : Service() {
             "lindrop:active-transfer-cpu"
         ).apply {
             setReferenceCounted(false)
-            // Safety cap (2 hours max) so a hung socket can never drain battery overnight
             acquire(2 * 60 * 60 * 1000L)
         }
     }
@@ -158,6 +189,7 @@ class TransferForegroundService : Service() {
         const val ACTION_START = "io.github.indrawan007.lindrop.START_TRANSFER"
         const val ACTION_CANCEL = "io.github.indrawan007.lindrop.CANCEL_TRANSFER"
         const val EXTRA_PEER_HOST = "extra_peer_host"
+        const val EXTRA_LIVE_LAN_ENDPOINT = "extra_live_lan_endpoint"
         const val EXTRA_URIS = "extra_uris"
         const val EXTRA_TEXT = "extra_text"
 
@@ -166,16 +198,17 @@ class TransferForegroundService : Service() {
             peerHost: String,
             uris: ArrayList<Uri>,
             sharedText: String? = null,
+            liveLanEndpoint: String = "",
         ) {
             val intent = Intent(context, TransferForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_PEER_HOST, peerHost)
+                putExtra(EXTRA_LIVE_LAN_ENDPOINT, liveLanEndpoint)
                 putParcelableArrayListExtra(EXTRA_URIS, uris)
                 if (!sharedText.isNullOrBlank()) {
                     putExtra(EXTRA_TEXT, sharedText)
                 }
             }
-            // Persist temporary read URI grant to TransferForegroundService
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             context.startForegroundService(intent)
         }

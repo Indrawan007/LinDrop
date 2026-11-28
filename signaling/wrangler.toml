@@ -10,3 +10,13 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["PairingRoomDO"]
+
+# Cloudflare R2 Free Tier (10 GB free storage + $0 egress fee) for E2EE Offline Mailbox:
+# Create once with: npx wrangler r2 bucket create lindrop-mailbox
+[[r2_buckets]]
+binding = "MAILBOX_BUCKET"
+bucket_name = "lindrop-mailbox"
+
+# Daily TTL sweep (03:00 UTC) deletes uncollected envelopes > 7 days old so Free Tier never fills up
+[triggers]
+crons = ["0 3 * * *"]

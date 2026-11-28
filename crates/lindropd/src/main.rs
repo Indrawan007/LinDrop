@@ -1,9 +1,12 @@
-//! `lindropd` — Headless Linux Background Daemon for LinDrop.
+//! `lindropd` — Headless Linux Daemon for LinDrop (`< 8 MB RSS` idle).
 //!
-//! Engineered for `< 8 MB RSS` idle memory:
-//! - Single-threaded Tokio `current_thread` runtime (no 16-thread pool overhead).
-//! - Holds zero GTK/Wayland/GPU resources; uses D-Bus / CLI portals for notifications & clipboard.
-//! - Serves mTLS 1.3 HTTP Range transfers on `0.0.0.0:53317` and IPC on `$XDG_RUNTIME_DIR/lindrop.sock`.
+//! Capabilities:
+//! - Single-threaded Tokio `current_thread` runtime.
+//! - Permanent QR Pairing (`v=2` Ed25519 + 256-bit E2EE `ChaCha20-Poly1305` secret).
+//! - SmartSend: tries instant LAN mTLS 1.3 first (`0` cloud bytes); if recipient is powered OFF,
+//!   encrypts & stores to Cloudflare R2 Free Tier Mailbox (or queues to `0-RAM` disk Outbox).
+//! - Manual-Open Auto-Sync (`SyncOffline`): pulls & BLAKE3-verifies offline files, deletes them
+//!   from R2 immediately, and flushes queued Outbox jobs.
 
 mod desktop_integration;
 
@@ -27,10 +30,15 @@ use lindrop_core::ipc::{
 use lindrop_core::lan_http::{
     ClipboardPayload, LanTransferClient, LanTransferServer, SessionHooks, TransferControlHandle,
 };
+use lindrop_core::mailbox::{
+    ChannelKeys, EncryptedMailboxClient, MAX_MAILBOX_FILE_BYTES,
+};
 use lindrop_core::manifest::build_zero_temp_manifest;
+use lindrop_core::outbox::{OutboxJob, OutboxStore, SmartDeliveryMode};
 use lindrop_core::progress::{ProgressSnapshot, TransferState};
 use lindrop_core::protocol::{PairingTicket, Platform, TransferSessionOffer};
-use lindrop_core::trust::{TrustStore, TrustedPeer};
+use lindrop_core::qr::{compute_pair_complete_proof, PermanentPairQr};
+use lindrop_core::trust::{PairCompletePayload, PendingQrInvite, TrustStore, TrustedPeer};
 use lindrop_core::DEFAULT_LAN_PORT;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -42,8 +50,10 @@ struct DaemonRuntime {
     listen_port: u16,
     download_dir: PathBuf,
     trust_store_path: PathBuf,
+    outbox_path: PathBuf,
     identity: DeviceIdentity,
     trust_store: Arc<StdRwLock<TrustStore>>,
+    outbox_store: Arc<StdRwLock<OutboxStore>>,
     discovered_peers: Arc<RwLock<HashMap<String, DiscoveredPeerSummary>>>,
     active_controls: RwLock<HashMap<String, Arc<TransferControlHandle>>>,
     progress_tx: broadcast::Sender<ProgressSnapshot>,
@@ -51,6 +61,7 @@ struct DaemonRuntime {
 
 struct DaemonSessionHooks {
     trust_store: Arc<StdRwLock<TrustStore>>,
+    trust_store_path: PathBuf,
     progress_tx: broadcast::Sender<ProgressSnapshot>,
     download_dir: PathBuf,
 }
@@ -66,16 +77,23 @@ impl SessionHooks for DaemonSessionHooks {
         let mib = (offer.total_bytes as f64) / (1024.0 * 1024.0);
         if trusted_auto {
             send_desktop_notification(
-                &format!("Receiving from {} (Trusted)", offer.sender_name),
-                &format!("{} file(s) ({mib:.1} MiB) -> {}", offer.files.len(), self.download_dir.display()),
+                &format!("Menerima dari {} (Terhubung Permanen)", offer.sender_name),
+                &format!(
+                    "{} file ({mib:.1} MiB) -> {}",
+                    offer.files.len(),
+                    self.download_dir.display()
+                ),
             );
             return true;
         }
 
-        // Default LAN TOFU notification when running headless
         send_desktop_notification(
-            &format!("Incoming Drop from {}", offer.sender_name),
-            &format!("Streaming {} file(s) ({mib:.1} MiB) to {}", offer.files.len(), self.download_dir.display()),
+            &format!("File Masuk dari {}", offer.sender_name),
+            &format!(
+                "Menyimpan {} file ({mib:.1} MiB) ke {}",
+                offer.files.len(),
+                self.download_dir.display()
+            ),
         );
         true
     }
@@ -83,8 +101,8 @@ impl SessionHooks for DaemonSessionHooks {
     fn on_progress(&self, snapshot: ProgressSnapshot) {
         if snapshot.state == TransferState::Completed {
             send_desktop_notification(
-                "LinDrop Transfer Complete",
-                &format!("Saved to {}", self.download_dir.display()),
+                "Transfer LinDrop Selesai",
+                &format!("Tersimpan di {}", self.download_dir.display()),
             );
         }
         let _ = self.progress_tx.send(snapshot);
@@ -93,7 +111,27 @@ impl SessionHooks for DaemonSessionHooks {
     fn on_clipboard(&self, _peer_fingerprint_hex: &str, payload: ClipboardPayload) {
         copy_to_linux_clipboard(&payload.text);
         let preview: String = payload.text.chars().take(64).collect();
-        send_desktop_notification("Clipboard Received from Android", &preview);
+        send_desktop_notification("Clipboard Masuk dari Perangkat", &preview);
+    }
+
+    fn on_pair_complete(
+        &self,
+        _peer_addr: Option<SocketAddr>,
+        payload: PairCompletePayload,
+    ) -> bool {
+        let now = unix_now_secs();
+        let Ok(mut ts) = self.trust_store.write() else {
+            return false;
+        };
+        if let Some(peer) = ts.accept_pair_complete(&payload, now) {
+            let _ = ts.save_atomic(&self.trust_store_path);
+            send_desktop_notification(
+                "Perangkat Terhubung Selamanya!",
+                &format!("{} kini terhubung permanen (E2EE aktif)", peer.display_name),
+            );
+            return true;
+        }
+        false
     }
 }
 
@@ -112,17 +150,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&config_dir)?;
     let identity_path = config_dir.join("identity.json");
     let trust_store_path = config_dir.join("trusted_peers.json");
+    let outbox_path = config_dir.join("outbox.json");
 
     let device_name = detect_hostname();
     let identity = DeviceIdentity::load_or_generate(&identity_path, &device_name)?;
-    let trust_store = Arc::new(StdRwLock::new(TrustStore::load_or_default(&trust_store_path)?));
+    let mut initial_trust = TrustStore::load_or_default(&trust_store_path)?;
+    if initial_trust.default_mailbox_url.is_none() {
+        if let Ok(env_mbx) = env::var("LINDROP_MAILBOX_URL") {
+            let trimmed = env_mbx.trim().to_string();
+            if !trimmed.is_empty() {
+                initial_trust.default_mailbox_url = Some(trimmed);
+                let _ = initial_trust.save_atomic(&trust_store_path);
+            }
+        }
+    }
+
+    let trust_store = Arc::new(StdRwLock::new(initial_trust));
+    let outbox_store = Arc::new(StdRwLock::new(OutboxStore::load_or_default(&outbox_path)?));
     let download_dir = resolve_download_dir();
     fs::create_dir_all(&download_dir)?;
 
     let (progress_tx, _) = broadcast::channel(64);
     let discovered_peers = Arc::new(RwLock::new(HashMap::new()));
 
-    // Spawn conflict-free Avahi mDNS registration & discovery
     spawn_avahi_publisher(
         device_name.clone(),
         DEFAULT_LAN_PORT,
@@ -130,9 +180,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     spawn_avahi_browser(Arc::clone(&discovered_peers));
 
-    // Spawn mTLS 1.3 LAN HTTP Range Server
     let hooks = Arc::new(DaemonSessionHooks {
         trust_store: Arc::clone(&trust_store),
+        trust_store_path: trust_store_path.clone(),
         progress_tx: progress_tx.clone(),
         download_dir: download_dir.clone(),
     });
@@ -148,7 +198,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Bind Unix Domain Socket IPC (`0600`)
     let sock_path = default_unix_socket_path();
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
@@ -164,8 +213,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listen_port: DEFAULT_LAN_PORT,
         download_dir,
         trust_store_path,
+        outbox_path,
         identity,
         trust_store,
+        outbox_store,
         discovered_peers,
         active_controls: RwLock::new(HashMap::new()),
         progress_tx,
@@ -175,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         socket = %sock_path.display(),
         port = DEFAULT_LAN_PORT,
         fp = &runtime.identity.fingerprint_hex()[..16],
-        "lindropd ready (single-thread low-RSS mode)"
+        "lindropd ready (single-thread low-RSS + E2EE Offline Mailbox ready)"
     );
 
     loop {
@@ -229,7 +280,6 @@ async fn handle_ipc_client(
             }
         };
 
-        // Streaming subscription mode (`SubscribeEvents`) keeps emitting 10 Hz ProgressSnapshots
         if matches!(req, IpcRequest::SubscribeEvents) {
             let mut rx = rt.progress_tx.subscribe();
             write_ipc_line(&mut writer, &IpcResponse::Ack).await?;
@@ -249,11 +299,12 @@ async fn dispatch_request(req: IpcRequest, rt: &Arc<DaemonRuntime>) -> IpcRespon
     match req {
         IpcRequest::Status => {
             let active_transfers = rt.active_controls.read().await.len();
-            let trusted_count = rt
+            let (trusted_count, default_mailbox_url) = rt
                 .trust_store
                 .read()
-                .map(|ts| ts.list().len())
-                .unwrap_or(0);
+                .map(|ts| (ts.list().len(), ts.default_mailbox_url.clone()))
+                .unwrap_or((0, None));
+            let outbox_pending = rt.outbox_store.read().map(|o| o.len()).unwrap_or(0);
             IpcResponse::Status {
                 daemon_version: env!("CARGO_PKG_VERSION").to_string(),
                 device_name: rt.device_name.clone(),
@@ -262,13 +313,116 @@ async fn dispatch_request(req: IpcRequest, rt: &Arc<DaemonRuntime>) -> IpcRespon
                 download_dir: rt.download_dir.clone(),
                 active_transfers,
                 trusted_count,
+                outbox_pending,
+                default_mailbox_url,
             }
         }
 
         IpcRequest::ListPeers => {
-            let peers = rt.discovered_peers.read().await.values().cloned().collect();
-            IpcResponse::Peers { peers }
+            let mut combined: HashMap<String, DiscoveredPeerSummary> =
+                rt.discovered_peers.read().await.clone();
+
+            // Always include permanently paired devices even when they are powered OFF!
+            if let Ok(ts) = rt.trust_store.read() {
+                for tp in ts.list() {
+                    let already_live = combined.values().any(|p| {
+                        p.peer_id.eq_ignore_ascii_case(&tp.cert_fingerprint_hex)
+                            || p.display_name.eq_ignore_ascii_case(&tp.display_name)
+                    });
+                    if !already_live {
+                        combined.insert(
+                            tp.cert_fingerprint_hex.clone(),
+                            DiscoveredPeerSummary {
+                                peer_id: tp.cert_fingerprint_hex.clone(),
+                                display_name: tp.display_name.clone(),
+                                platform: tp.platform,
+                                trusted: true,
+                                via_lan: false,
+                                endpoint: tp.last_known_addr.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            IpcResponse::Peers {
+                peers: combined.into_values().collect(),
+            }
         }
+
+        IpcRequest::OutboxList => {
+            let jobs = rt
+                .outbox_store
+                .read()
+                .map(|o| o.list())
+                .unwrap_or_default();
+            IpcResponse::OutboxJobs { jobs }
+        }
+
+        IpcRequest::SetMailboxUrl { url } => {
+            let clean_url = url
+                .map(|u| u.trim().trim_end_matches('/').to_string())
+                .filter(|u| !u.is_empty());
+            let save_res = rt.trust_store.write().ok().map(|mut ts| {
+                ts.default_mailbox_url = clean_url;
+                ts.save_atomic(&rt.trust_store_path)
+            });
+            match save_res {
+                Some(Ok(())) => IpcResponse::Ack,
+                _ => IpcResponse::Error {
+                    message: "gagal menyimpan konfigurasi URL Mailbox".into(),
+                },
+            }
+        }
+
+        IpcRequest::GeneratePermanentQr => {
+            let local_addrs = detect_primary_lan_addr(rt.listen_port);
+            let mbx_url = rt
+                .trust_store
+                .read()
+                .ok()
+                .and_then(|ts| ts.default_mailbox_url.clone());
+
+            let qr = match PermanentPairQr::generate(
+                rt.device_name.clone(),
+                Platform::Linux,
+                rt.identity.fingerprint_hex().to_string(),
+                local_addrs,
+                mbx_url.clone(),
+            ) {
+                Ok(q) => q,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    }
+                }
+            };
+
+            let invite_id = match qr.invite_id() {
+                Ok(id) => id,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    }
+                }
+            };
+
+            if let Ok(mut ts) = rt.trust_store.write() {
+                ts.register_pending_invite(PendingQrInvite {
+                    invite_id,
+                    shared_secret_hex: qr.shared_secret_hex.clone(),
+                    mailbox_url: mbx_url,
+                    created_at_unix_secs: unix_now_secs(),
+                });
+                let _ = ts.save_atomic(&rt.trust_store_path);
+            }
+
+            let uri = qr.to_uri();
+            IpcResponse::PermanentQrReady { qr, uri }
+        }
+
+        IpcRequest::AcceptPermanentQr { uri } => handle_accept_permanent_qr(&uri, rt).await,
+
+        IpcRequest::SyncOffline => execute_manual_open_sync(rt).await,
 
         IpcRequest::TrustList => {
             let peers = rt
@@ -284,17 +438,18 @@ async fn dispatch_request(req: IpcRequest, rt: &Arc<DaemonRuntime>) -> IpcRespon
             display_name,
             auto_accept_files,
         } => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let now = unix_now_secs();
             let save_res = rt.trust_store.write().ok().map(|mut ts| {
+                let default_mbx = ts.default_mailbox_url.clone();
                 ts.upsert(TrustedPeer {
                     cert_fingerprint_hex: fingerprint_hex,
                     display_name,
                     platform: Platform::Android,
                     auto_accept_files,
                     paired_at_unix_secs: now,
+                    shared_secret_hex: None,
+                    mailbox_url: default_mbx,
+                    last_known_addr: None,
                 });
                 ts.save_atomic(&rt.trust_store_path)
             });
@@ -337,84 +492,10 @@ async fn dispatch_request(req: IpcRequest, rt: &Arc<DaemonRuntime>) -> IpcRespon
             IpcResponse::PairingReady { ticket }
         }
 
-        IpcRequest::SendFiles { peer_id, paths } => {
-            let (files, total_bytes) = match build_zero_temp_manifest(&paths) {
-                Ok(res) => res,
-                Err(err) => {
-                    return IpcResponse::Error {
-                        message: err.to_string(),
-                    }
-                }
-            };
-
-            let Some(peer_addr) = resolve_peer_socket_addr(&peer_id, rt).await else {
-                return IpcResponse::Error {
-                    message: format!(
-                        "peer '{peer_id}' not found on LAN (pass IP:port e.g. 192.168.1.50:53317 or scan device first)"
-                    ),
-                };
-            };
-
-            let session_id = format!("ld-{}", generate_ephemeral_token());
-            let control = Arc::new(TransferControlHandle::new());
-            rt.active_controls
-                .write()
-                .await
-                .insert(session_id.clone(), Arc::clone(&control));
-
-            let rt_bg = Arc::clone(rt);
-            let sid_bg = session_id.clone();
-            tokio::spawn(async move {
-                let client = LanTransferClient::new(
-                    rt_bg.identity.clone(),
-                    rt_bg.device_name.clone(),
-                    Platform::Linux,
-                );
-                let tx = rt_bg.progress_tx.clone();
-                let res = client
-                    .send_paths(peer_addr, None, sid_bg.clone(), &paths, &control, move |snap| {
-                        let _ = tx.send(snap);
-                    })
-                    .await;
-
-                rt_bg.active_controls.write().await.remove(&sid_bg);
-                if let Err(err) = res {
-                    warn!(session = %sid_bg, "Outbound transfer failed: {err}");
-                    let _ = rt_bg.progress_tx.send(ProgressSnapshot {
-                        session_id: sid_bg,
-                        state: TransferState::Failed,
-                        transferred_bytes: 0,
-                        total_bytes,
-                        speed_bytes_per_sec: 0,
-                        eta_seconds: None,
-                    });
-                }
-            });
-
-            IpcResponse::TransferQueued {
-                session_id,
-                file_count: files.len(),
-                total_bytes,
-            }
-        }
+        IpcRequest::SendFiles { peer_id, paths } => handle_smart_send_files(peer_id, paths, rt).await,
 
         IpcRequest::SendClipboard { peer_id, text } => {
-            let Some(peer_addr) = resolve_peer_socket_addr(&peer_id, rt).await else {
-                return IpcResponse::Error {
-                    message: format!("peer '{peer_id}' not found (pass IP:port or discovered peer name)"),
-                };
-            };
-            let client = LanTransferClient::new(
-                rt.identity.clone(),
-                rt.device_name.clone(),
-                Platform::Linux,
-            );
-            match client.send_clipboard(peer_addr, None, text).await {
-                Ok(()) => IpcResponse::Ack,
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
-            }
+            handle_smart_send_clipboard(peer_id, text, rt).await
         }
 
         IpcRequest::TransferAction { session_id, action } => {
@@ -437,25 +518,606 @@ async fn dispatch_request(req: IpcRequest, rt: &Arc<DaemonRuntime>) -> IpcRespon
     }
 }
 
-async fn resolve_peer_socket_addr(peer_id: &str, rt: &DaemonRuntime) -> Option<SocketAddr> {
+async fn handle_accept_permanent_qr(uri: &str, rt: &Arc<DaemonRuntime>) -> IpcResponse {
+    let qr = match PermanentPairQr::from_uri(uri) {
+        Ok(q) => q,
+        Err(e) => {
+            return IpcResponse::Error {
+                message: e.to_string(),
+            }
+        }
+    };
+    let secret = match qr.shared_secret_bytes() {
+        Ok(s) => s,
+        Err(e) => {
+            return IpcResponse::Error {
+                message: e.to_string(),
+            }
+        }
+    };
+    let invite_id = match qr.invite_id() {
+        Ok(id) => id,
+        Err(e) => {
+            return IpcResponse::Error {
+                message: e.to_string(),
+            }
+        }
+    };
+
+    let primary_lan = detect_primary_lan_addr(rt.listen_port)
+        .into_iter()
+        .next()
+        .map(|a| a.to_string());
+    let first_peer_addr = qr.local_addrs.first().map(ToString::to_string);
+
+    let effective_mbx = qr.mailbox_url.clone().or_else(|| {
+        rt.trust_store
+            .read()
+            .ok()
+            .and_then(|ts| ts.default_mailbox_url.clone())
+    });
+
+    let peer = TrustedPeer {
+        cert_fingerprint_hex: qr.cert_fingerprint_hex.clone(),
+        display_name: qr.device_name.clone(),
+        platform: qr.platform,
+        auto_accept_files: true,
+        paired_at_unix_secs: unix_now_secs(),
+        shared_secret_hex: Some(qr.shared_secret_hex.clone()),
+        mailbox_url: effective_mbx.clone(),
+        last_known_addr: first_peer_addr,
+    };
+
+    if let Ok(mut ts) = rt.trust_store.write() {
+        if ts.default_mailbox_url.is_none() && effective_mbx.is_some() {
+            ts.default_mailbox_url = effective_mbx.clone();
+        }
+        ts.upsert(peer.clone());
+        let _ = ts.save_atomic(&rt.trust_store_path);
+    }
+
+    let my_fp = rt.identity.fingerprint_hex().to_string();
+    let proof_hex = compute_pair_complete_proof(&secret, &my_fp, &rt.device_name);
+    let ack_payload = PairCompletePayload {
+        invite_id,
+        responder_fp_hex: my_fp,
+        responder_name: rt.device_name.clone(),
+        responder_platform: Platform::Linux,
+        responder_addr: primary_lan,
+        mailbox_url: effective_mbx.clone(),
+        proof_hex,
+    };
+
+    // 1. Try instant 1-RTT LAN pair-complete
+    let mut completed_lan = false;
+    let client = LanTransferClient::new(
+        rt.identity.clone(),
+        rt.device_name.clone(),
+        Platform::Linux,
+    );
+    for addr in &qr.local_addrs {
+        if client
+            .send_pair_complete(*addr, Some(qr.cert_fingerprint_hex.clone()), &ack_payload)
+            .await
+            .is_ok()
+        {
+            completed_lan = true;
+            break;
+        }
+    }
+
+    // 2. If LAN wasn't reachable and mailbox_url exists, post encrypted PairAck to R2!
+    let mut queued_cloud_ack = false;
+    if !completed_lan {
+        if let Some(mbx) = &effective_mbx {
+            let ack_keys = ChannelKeys::derive_pair_ack(&secret, &qr.cert_fingerprint_hex);
+            let mbx_client = EncryptedMailboxClient::new(mbx.clone());
+            if mbx_client
+                .upload_pair_ack(&ack_keys, ack_payload)
+                .await
+                .is_ok()
+            {
+                queued_cloud_ack = true;
+            }
+        }
+    }
+
+    IpcResponse::PairAccepted {
+        peer,
+        completed_lan,
+        queued_cloud_ack,
+    }
+}
+
+async fn handle_smart_send_files(
+    peer_id: String,
+    paths: Vec<PathBuf>,
+    rt: &Arc<DaemonRuntime>,
+) -> IpcResponse {
+    let (files, total_bytes) = match build_zero_temp_manifest(&paths) {
+        Ok(res) => res,
+        Err(err) => {
+            return IpcResponse::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    let paired_peer = rt
+        .trust_store
+        .read()
+        .ok()
+        .and_then(|ts| ts.find_by_id_or_name(&peer_id).cloned());
+    let lan_addr = resolve_peer_socket_addr(&peer_id, paired_peer.as_ref(), rt).await;
+
+    if lan_addr.is_none() && paired_peer.is_none() {
+        return IpcResponse::Error {
+            message: format!(
+                "Perangkat '{peer_id}' belum terhubung. Scan QR sekali agar bisa kirim kapan saja (termasuk saat perangkat mati)!"
+            ),
+        };
+    }
+
+    let predicted_mode = if lan_addr.is_some() {
+        SmartDeliveryMode::DirectLanP2p
+    } else if paired_peer
+        .as_ref()
+        .and_then(|p| effective_peer_mailbox_url(p, rt))
+        .is_some()
+        && total_bytes <= MAX_MAILBOX_FILE_BYTES
+    {
+        SmartDeliveryMode::EncryptedCloudMailbox
+    } else {
+        SmartDeliveryMode::LocalDiskOutbox
+    };
+
+    let session_id = format!("ld-{}", generate_ephemeral_token());
+    let control = Arc::new(TransferControlHandle::new());
+    rt.active_controls
+        .write()
+        .await
+        .insert(session_id.clone(), Arc::clone(&control));
+
+    let rt_bg = Arc::clone(rt);
+    let sid_bg = session_id.clone();
+    tokio::spawn(async move {
+        let mut delivered = false;
+
+        // Stage 1: Try Direct LAN mTLS 1.3 first (`0` cloud bytes, full Wi-Fi speed!)
+        if let Some(addr) = lan_addr {
+            let client = LanTransferClient::new(
+                rt_bg.identity.clone(),
+                rt_bg.device_name.clone(),
+                Platform::Linux,
+            );
+            let tx = rt_bg.progress_tx.clone();
+            let expected_fp = paired_peer.as_ref().map(|p| p.cert_fingerprint_hex.clone());
+            if client
+                .send_paths(addr, expected_fp, sid_bg.clone(), &paths, &control, move |snap| {
+                    let _ = tx.send(snap);
+                })
+                .await
+                .is_ok()
+            {
+                if let Some(tp) = &paired_peer {
+                    if let Ok(mut ts) = rt_bg.trust_store.write() {
+                        ts.update_last_known_addr(&tp.cert_fingerprint_hex, addr.to_string());
+                        let _ = ts.save_atomic(&rt_bg.trust_store_path);
+                    }
+                }
+                delivered = true;
+            }
+        }
+
+        // Stage 2: Recipient is powered OFF / offline -> E2EE Cloud Mailbox (R2) or Local Disk Outbox!
+        if !delivered {
+            if let Some(tp) = &paired_peer {
+                if let (Some(secret), Some(mbx_url)) = (
+                    tp.shared_secret_bytes(),
+                    effective_peer_mailbox_url(tp, &rt_bg),
+                ) {
+                    if total_bytes <= MAX_MAILBOX_FILE_BYTES {
+                        let keys = ChannelKeys::derive_directional(
+                            &secret,
+                            rt_bg.identity.fingerprint_hex(),
+                            &tp.cert_fingerprint_hex,
+                        );
+                        let mbx_client = EncryptedMailboxClient::new(mbx_url);
+                        match mbx_client
+                            .upload_paths(
+                                &keys,
+                                rt_bg.identity.fingerprint_hex(),
+                                &rt_bg.device_name,
+                                Platform::Linux,
+                                &paths,
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                delivered = true;
+                                send_desktop_notification(
+                                    "Terkirim ke Kotak Surat Terenkripsi (E2EE)",
+                                    &format!(
+                                        "{} sedang mati — file otomatis masuk saat ia dibuka!",
+                                        tp.display_name
+                                    ),
+                                );
+                                let _ = rt_bg.progress_tx.send(ProgressSnapshot {
+                                    session_id: sid_bg.clone(),
+                                    state: TransferState::Completed,
+                                    transferred_bytes: total_bytes,
+                                    total_bytes,
+                                    speed_bytes_per_sec: 0,
+                                    eta_seconds: Some(0),
+                                });
+                            }
+                            Err(err) => {
+                                warn!("E2EE Mailbox upload failed, falling back to Outbox: {err}");
+                            }
+                        }
+                    }
+                }
+
+                // Stage 3: Persistent Disk Outbox (`0 MB` idle RAM)
+                if !delivered {
+                    if let Ok(mut ob) = rt_bg.outbox_store.write() {
+                        ob.enqueue(OutboxJob {
+                            job_id: sid_bg.clone(),
+                            target_peer_fp: tp.cert_fingerprint_hex.clone(),
+                            target_peer_name: tp.display_name.clone(),
+                            paths: paths.clone(),
+                            clipboard_text: None,
+                            total_bytes,
+                            created_at_unix_secs: unix_now_secs(),
+                            last_error: None,
+                        });
+                        let _ = ob.save_atomic(&rt_bg.outbox_path);
+                    }
+                    send_desktop_notification(
+                        "Masuk Antrean Kirim Otomatis",
+                        &format!(
+                            "{} sedang mati — file akan terkirim otomatis saat terhubung.",
+                            tp.display_name
+                        ),
+                    );
+                    let _ = rt_bg.progress_tx.send(ProgressSnapshot {
+                        session_id: sid_bg.clone(),
+                        state: TransferState::Completed,
+                        transferred_bytes: total_bytes,
+                        total_bytes,
+                        speed_bytes_per_sec: 0,
+                        eta_seconds: Some(0),
+                    });
+                    delivered = true;
+                }
+            }
+        }
+
+        rt_bg.active_controls.write().await.remove(&sid_bg);
+        if !delivered {
+            let _ = rt_bg.progress_tx.send(ProgressSnapshot {
+                session_id: sid_bg,
+                state: TransferState::Failed,
+                transferred_bytes: 0,
+                total_bytes,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+            });
+        }
+    });
+
+    IpcResponse::TransferQueued {
+        session_id,
+        file_count: files.len(),
+        total_bytes,
+        delivery_mode: Some(predicted_mode),
+    }
+}
+
+async fn handle_smart_send_clipboard(
+    peer_id: String,
+    text: String,
+    rt: &Arc<DaemonRuntime>,
+) -> IpcResponse {
+    let paired_peer = rt
+        .trust_store
+        .read()
+        .ok()
+        .and_then(|ts| ts.find_by_id_or_name(&peer_id).cloned());
+    let lan_addr = resolve_peer_socket_addr(&peer_id, paired_peer.as_ref(), rt).await;
+
+    if let Some(addr) = lan_addr {
+        let client = LanTransferClient::new(
+            rt.identity.clone(),
+            rt.device_name.clone(),
+            Platform::Linux,
+        );
+        if client
+            .send_clipboard(
+                addr,
+                paired_peer.as_ref().map(|p| p.cert_fingerprint_hex.clone()),
+                text.clone(),
+            )
+            .await
+            .is_ok()
+        {
+            return IpcResponse::Ack;
+        }
+    }
+
+    if let Some(tp) = paired_peer {
+        if let (Some(secret), Some(mbx_url)) =
+            (tp.shared_secret_bytes(), effective_peer_mailbox_url(&tp, rt))
+        {
+            let keys = ChannelKeys::derive_directional(
+                &secret,
+                rt.identity.fingerprint_hex(),
+                &tp.cert_fingerprint_hex,
+            );
+            let mbx_client = EncryptedMailboxClient::new(mbx_url);
+            if mbx_client
+                .upload_clipboard(
+                    &keys,
+                    rt.identity.fingerprint_hex(),
+                    &rt.device_name,
+                    Platform::Linux,
+                    text.clone(),
+                )
+                .await
+                .is_ok()
+            {
+                return IpcResponse::Ack;
+            }
+        }
+
+        if let Ok(mut ob) = rt.outbox_store.write() {
+            ob.enqueue(OutboxJob {
+                job_id: format!("clip-{}", generate_ephemeral_token()),
+                target_peer_fp: tp.cert_fingerprint_hex,
+                target_peer_name: tp.display_name,
+                paths: Vec::new(),
+                clipboard_text: Some(text),
+                total_bytes: 0,
+                created_at_unix_secs: unix_now_secs(),
+                last_error: None,
+            });
+            let _ = ob.save_atomic(&rt.outbox_path);
+        }
+        return IpcResponse::Ack;
+    }
+
+    IpcResponse::Error {
+        message: format!("Perangkat '{peer_id}' tidak ditemukan atau belum dipasangkan via QR."),
+    }
+}
+
+/// Triggered automatically when the user manually opens `lindrop-gtk` or runs `lindrop sync`:
+/// 1. Completes any remote QR `PairAck` envelopes on R2.
+/// 2. Downloads, decrypts, and `BLAKE3`-verifies offline files from R2, then deletes them from R2!
+/// 3. Flushes any queued local `OutboxJob`s over LAN P2P or E2EE Mailbox.
+async fn execute_manual_open_sync(rt: &Arc<DaemonRuntime>) -> IpcResponse {
+    let my_fp = rt.identity.fingerprint_hex().to_string();
+    let mut downloaded_files = Vec::new();
+    let mut received_clipboards = 0usize;
+    let mut newly_paired = Vec::new();
+
+    // 1. Check pending QR invites for remote `PairAck` envelopes
+    let pending_snapshot = rt
+        .trust_store
+        .read()
+        .map(|ts| (ts.pending_invites.values().cloned().collect::<Vec<_>>(), ts.default_mailbox_url.clone()))
+        .unwrap_or_default();
+
+    for inv in pending_snapshot.0 {
+        let Some(secret) = inv.shared_secret_bytes() else {
+            continue;
+        };
+        let Some(mbx_url) = inv.mailbox_url.or_else(|| pending_snapshot.1.clone()) else {
+            continue;
+        };
+        let ack_keys = ChannelKeys::derive_pair_ack(&secret, &my_fp);
+        let client = EncryptedMailboxClient::new(mbx_url);
+        if let Ok(pulled) = client.pull_and_ack_inbox(&ack_keys, &rt.download_dir).await {
+            for ack in pulled.pair_acks {
+                if let Ok(mut ts) = rt.trust_store.write() {
+                    if let Some(peer) = ts.accept_pair_complete(&ack, unix_now_secs()) {
+                        newly_paired.push(peer.display_name.clone());
+                        let _ = ts.save_atomic(&rt.trust_store_path);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pull E2EE offline files & clipboards from all paired peers
+    let peers_snapshot: Vec<TrustedPeer> = rt
+        .trust_store
+        .read()
+        .map(|ts| ts.list().into_iter().cloned().collect())
+        .unwrap_or_default();
+
+    for peer in &peers_snapshot {
+        let Some(secret) = peer.shared_secret_bytes() else {
+            continue;
+        };
+        let Some(mbx_url) = effective_peer_mailbox_url(peer, rt) else {
+            continue;
+        };
+        let inbox_keys = ChannelKeys::derive_directional(&secret, &peer.cert_fingerprint_hex, &my_fp);
+        let client = EncryptedMailboxClient::new(mbx_url);
+        if let Ok(pulled) = client.pull_and_ack_inbox(&inbox_keys, &rt.download_dir).await {
+            for clip in pulled.received_clipboards {
+                copy_to_linux_clipboard(&clip);
+                received_clipboards += 1;
+            }
+            downloaded_files.extend(pulled.downloaded_files);
+        }
+    }
+
+    if !downloaded_files.is_empty() {
+        send_desktop_notification(
+            "File Offline Berhasil Masuk!",
+            &format!(
+                "{} file diterima otomatis ke {}",
+                downloaded_files.len(),
+                rt.download_dir.display()
+            ),
+        );
+    }
+
+    // 3. Flush persistent local Outbox jobs
+    let jobs_snapshot = rt
+        .outbox_store
+        .read()
+        .map(|o| o.list())
+        .unwrap_or_default();
+    let mut flushed_outbox_jobs = 0usize;
+
+    for job in jobs_snapshot {
+        let paired_opt = rt
+            .trust_store
+            .read()
+            .ok()
+            .and_then(|ts| ts.get(&job.target_peer_fp).cloned());
+        let Some(tp) = paired_opt else {
+            continue;
+        };
+
+        let mut job_done = false;
+        if let Some(addr) = resolve_peer_socket_addr(&tp.cert_fingerprint_hex, Some(&tp), rt).await {
+            let client = LanTransferClient::new(
+                rt.identity.clone(),
+                rt.device_name.clone(),
+                Platform::Linux,
+            );
+            if let Some(clip_txt) = &job.clipboard_text {
+                job_done = client
+                    .send_clipboard(addr, Some(tp.cert_fingerprint_hex.clone()), clip_txt.clone())
+                    .await
+                    .is_ok();
+            } else {
+                let ctrl = TransferControlHandle::new();
+                job_done = client
+                    .send_paths(
+                        addr,
+                        Some(tp.cert_fingerprint_hex.clone()),
+                        job.job_id.clone(),
+                        &job.paths,
+                        &ctrl,
+                        |_| {},
+                    )
+                    .await
+                    .is_ok();
+            }
+        }
+
+        if !job_done && job.total_bytes <= MAX_MAILBOX_FILE_BYTES {
+            if let (Some(secret), Some(mbx_url)) =
+                (tp.shared_secret_bytes(), effective_peer_mailbox_url(&tp, rt))
+            {
+                let keys =
+                    ChannelKeys::derive_directional(&secret, &my_fp, &tp.cert_fingerprint_hex);
+                let client = EncryptedMailboxClient::new(mbx_url);
+                if let Some(clip_txt) = &job.clipboard_text {
+                    job_done = client
+                        .upload_clipboard(&keys, &my_fp, &rt.device_name, Platform::Linux, clip_txt.clone())
+                        .await
+                        .is_ok();
+                } else {
+                    job_done = client
+                        .upload_paths(&keys, &my_fp, &rt.device_name, Platform::Linux, &job.paths)
+                        .await
+                        .is_ok();
+                }
+            }
+        }
+
+        if job_done {
+            flushed_outbox_jobs += 1;
+            if let Ok(mut ob) = rt.outbox_store.write() {
+                ob.remove(&job.job_id);
+                let _ = ob.save_atomic(&rt.outbox_path);
+            }
+        }
+    }
+
+    let pending_outbox_jobs = rt.outbox_store.read().map(|o| o.len()).unwrap_or(0);
+
+    IpcResponse::SyncResult {
+        downloaded_files,
+        received_clipboards,
+        newly_paired,
+        flushed_outbox_jobs,
+        pending_outbox_jobs,
+    }
+}
+
+fn effective_peer_mailbox_url(peer: &TrustedPeer, rt: &DaemonRuntime) -> Option<String> {
+    peer.mailbox_url.clone().or_else(|| {
+        rt.trust_store
+            .read()
+            .ok()
+            .and_then(|ts| ts.default_mailbox_url.clone())
+    })
+}
+
+async fn resolve_peer_socket_addr(
+    peer_id: &str,
+    paired_peer: Option<&TrustedPeer>,
+    rt: &DaemonRuntime,
+) -> Option<SocketAddr> {
     if let Ok(addr) = peer_id.parse::<SocketAddr>() {
         return Some(addr);
     }
     if let Ok(ip) = peer_id.parse::<IpAddr>() {
         return Some(SocketAddr::new(ip, DEFAULT_LAN_PORT));
     }
+
     let guard = rt.discovered_peers.read().await;
     if peer_id == "default-trusted" {
-        return guard
+        if let Some(live) = guard
             .values()
             .next()
             .and_then(|p| p.endpoint.as_deref())
-            .and_then(|ep| ep.parse().ok());
+            .and_then(|ep| ep.parse().ok())
+        {
+            return Some(live);
+        }
     }
-    guard
+
+    if let Some(direct) = guard
         .get(peer_id)
         .and_then(|p| p.endpoint.as_deref())
         .and_then(|ep| ep.parse().ok())
+    {
+        return Some(direct);
+    }
+
+    if let Some(tp) = paired_peer {
+        // Match live mDNS discovery by fingerprint or device name first
+        if let Some(live_ep) = guard
+            .values()
+            .find(|d| {
+                d.peer_id.eq_ignore_ascii_case(&tp.cert_fingerprint_hex)
+                    || d.display_name.eq_ignore_ascii_case(&tp.display_name)
+            })
+            .and_then(|d| d.endpoint.as_deref())
+            .and_then(|ep| ep.parse().ok())
+        {
+            return Some(live_ep);
+        }
+
+        // Fall back to cached `last_known_addr` (probed with fast 1.8s TCP timeout!)
+        if let Some(cached) = tp
+            .last_known_addr
+            .as_deref()
+            .and_then(|ep| ep.parse().ok())
+        {
+            return Some(cached);
+        }
+    }
+
+    None
 }
 
 async fn write_ipc_line(
@@ -465,6 +1127,13 @@ async fn write_ipc_line(
     let mut encoded = serde_json::to_vec(resp)?;
     encoded.push(b'\n');
     writer.write_all(&encoded).await
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn generate_ephemeral_pin() -> String {
