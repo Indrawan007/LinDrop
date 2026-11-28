@@ -11,6 +11,7 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 lindrop-core = { path = "../lindrop-core" }
 blake3.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
