@@ -33,6 +33,7 @@ modules:
       - install -Dm755 target/release/lindrop /app/bin/lindrop
       - install -Dm755 target/release/lindrop-gtk /app/bin/lindrop-gtk
       - install -Dm644 packaging/linux/io.github.indrawan007.LinDrop.desktop /app/share/applications/io.github.indrawan007.LinDrop.desktop
+      - install -Dm644 packaging/linux/io.github.indrawan007.LinDrop.svg /app/share/icons/hicolor/scalable/apps/io.github.indrawan007.LinDrop.svg
       - install -Dm644 packaging/linux/io.github.indrawan007.LinDrop.metainfo.xml /app/share/metainfo/io.github.indrawan007.LinDrop.metainfo.xml
     sources:
       - type: dir

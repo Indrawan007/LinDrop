@@ -72,6 +72,17 @@ npm test            # Jalankan pengujian kebijakan kuota & frame signaling
 npx wrangler deploy # Deploy ke Cloudflare Workers Free Plan
 ```
 
+### 4. Rilis Otomatis GitHub Releases (`.AppImage` & `.apk`)
+Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) secara otomatis mengompilasi dan mempublikasikan berkas siap unduh ke halaman **GitHub Releases** (`LinDrop-<ver>-x86_64.AppImage`, `LinDrop-<ver>-linux-x86_64.tar.gz`, `LinDrop-<ver>-android-arm64-v8a.apk`, `LinDrop-<ver>-android-universal.apk`, dan `SHA256SUMS.txt`):
+```bash
+# Opsi A: Otomatis saat push tag versi
+git tag v0.1.0
+git push origin v0.1.0
+
+# Opsi B: Klik manual lewat tab GitHub Actions -> "Release (.AppImage & .apk)" -> "Run workflow"
+```
+> **Opsional (Signing Keystore Kustom Android):** Tanpa konfigurasi rahasia apapun, workflow rilis sudah otomatis menghasilkan APK bertanda tangan yang langsung bisa diinstal di ponsel Android. Untuk menandatangani dengan keystore produksi pribadi, tambahkan *Repository Secrets*: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, dan `ANDROID_KEY_PASSWORD`.
+
 ---
 
 ## Dokumentasi Lengkap
